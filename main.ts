@@ -1,4 +1,5 @@
-// coobscripts key server v26 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v27 — "the base" (Deno Deploy + Deno KV)
+// v27: player feedback. Scripts (menu v5) send it here; read it on the Feedback page.
 // v26: the key page guide follows the real Linkvertise steps (Get access → Watch Ads → Skip Ad x3 → Open here).
 // v25: the key page (getkey) shows a short step-by-step guide to Linkvertise before the Get key button.
 // v24: Make The Logo answers are saved one logo per entry. v23 and older kept them all in ONE entry,
@@ -22,7 +23,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v26";
+const VERSION = "v27";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -902,7 +903,7 @@ function postBtn(action: string, pass: string, label: string, fields: Record<str
   return `<form class="inline" method="POST" action="${action}"${confirmText ? ` onsubmit="return confirm(${esc(JSON.stringify(confirmText))})"` : ""}>${inner}<button class="${cls}">${esc(label)}</button></form>`;
 }
 function navBar(pass: string) {
-  return `<div class="row" style="margin-bottom:14px">${postBtn("/admin", pass, "Upload", { act: "page" }, "btn2 sm")}${postBtn("/versions", pass, "Versions", {}, "btn2 sm")}${postBtn("/games", pass, "Games", {}, "btn2 sm")}<a class="btn btn2 sm" href="/stats?pass=${encodeURIComponent(pass)}">Usage</a></div>`;
+  return `<div class="row" style="margin-bottom:14px">${postBtn("/admin", pass, "Upload", { act: "page" }, "btn2 sm")}${postBtn("/versions", pass, "Versions", {}, "btn2 sm")}${postBtn("/games", pass, "Games", {}, "btn2 sm")}${postBtn("/feedback", pass, "Feedback", {}, "btn2 sm")}<a class="btn btn2 sm" href="/stats?pass=${encodeURIComponent(pass)}">Usage</a></div>`;
 }
 
 function loginPage(title: string, action: string, flash = "") {
@@ -1167,7 +1168,82 @@ async function liveVersion(url: URL) {
   return text(m ? m.v : "");
 }
 
-async function route(req: Request): Promise<Response> {
+// ── player feedback (sent from the Feedback button in every script's menu) ──
+type Feedback = { at: number; kind: string; msg: string; contact: string; title: string; sid: string; v: string; place: string; ex: string; read?: boolean };
+const FB_PER_DAY = 5;          // per player (by connection), so nobody can flood it
+const FB_TOTAL_PER_DAY = 400;  // for everyone together
+const clip = (s: unknown, n: number) => String(s ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "").trim().slice(0, n);
+
+async function feedbackIn(req: Request, url: URL, ip: string) {
+  let d: Record<string, unknown> = {};
+  if (req.method === "POST") {
+    try { d = await req.json(); } catch { return json({ ok: false, err: "bad json" }); }
+  } else {
+    for (const [k, v] of url.searchParams) d[k] = v;
+  }
+  const msg = clip(d.msg, 600);
+  if (msg.length < 3) return json({ ok: false, err: "Write a little more first." });
+  const day = dayStamp();
+  const who = await sha8(ip + "|" + day);
+  const mine = ((await kv.get<number>(["fbrate", day, who])).value || 0);
+  const all = ((await kv.get<number>(["fbrate", day, "*"])).value || 0);
+  if (mine >= FB_PER_DAY) return json({ ok: false, err: "Thanks! You've sent a lot today, try again tomorrow." });
+  if (all >= FB_TOTAL_PER_DAY) return json({ ok: false, err: "Feedback is full for today, try tomorrow." });
+  await kv.set(["fbrate", day, who], mine + 1, { expireIn: 2 * 86400 * 1000 });
+  await kv.set(["fbrate", day, "*"], all + 1, { expireIn: 2 * 86400 * 1000 });
+  const kind = ["bug", "idea", "other"].includes(String(d.kind)) ? String(d.kind) : "other";
+  const fb: Feedback = {
+    at: Date.now(), kind, msg, contact: clip(d.contact, 60), title: clip(d.title, 60), sid: clip(d.sid, 30),
+    v: clip(d.v, 12), place: clip(d.place, 20).replace(/[^0-9]/g, ""), ex: clip(d.ex, 40),
+  };
+  await kv.set(["fb", fb.at, Math.floor(Math.random() * 1e6)], fb, { expireIn: 365 * 86400 * 1000 });
+  return json({ ok: true });
+}
+
+async function feedbackPage(pass: string, filter = "", flash = "") {
+  const items: { key: Deno.KvKey; v: Feedback }[] = [];
+  for await (const e of kv.list<Feedback>({ prefix: ["fb"] }, { reverse: true, limit: 300 })) items.push({ key: e.key, v: e.value });
+  const titles = [...new Set(items.map((i) => i.v.title || "?"))].sort();
+  const shown = items.filter((i) => !filter || (i.v.title || "?") === filter).slice(0, 120);
+  const unread = items.filter((i) => !i.v.read).length;
+  const badge = (k: string) => k === "bug" ? `<b class="bad">BUG</b>` : k === "idea" ? `<b class="ok">IDEA</b>` : `<b class="muted">OTHER</b>`;
+  const cards = shown.map((i) => {
+    const f = i.v; const id = `${i.key[1]}:${i.key[2]}`;
+    return `<div class="card" style="${f.read ? "opacity:.6" : ""}">${badge(f.kind)} <b>${esc(f.title || "?")}</b> ${f.v ? "v" + esc(f.v) : ""} <span class="muted">· ${rel(f.at)}${f.ex ? " · " + esc(f.ex) : ""}</span>
+<div style="margin:8px 0;white-space:pre-wrap;word-break:break-word">${esc(f.msg)}</div>
+${f.contact ? `<div class="muted">Contact: ${esc(f.contact)}</div>` : ""}
+<div class="row" style="margin-top:6px">${f.read ? "" : postBtn("/feedback", pass, "Mark read", { act: "read", id, f: filter }, "btn2 sm")}${postBtn("/feedback", pass, "Delete", { act: "del", id, f: filter }, "danger sm", "Delete this feedback?")}</div></div>`;
+  }).join("");
+  const filters = `<div class="row" style="margin-bottom:10px">${postBtn("/feedback", pass, "All", { f: "" }, filter ? "btn2 sm" : "sm")}${titles.map((t) => postBtn("/feedback", pass, t, { f: t }, filter === t ? "sm" : "btn2 sm")).join("")}</div>`;
+  return shell("Feedback", `<h2>Feedback</h2>${navBar(pass)}${flash ? `<p class="ok">${esc(flash)}</p>` : ""}
+<p class="muted">${items.length} messages (${unread} new). Sent from the Feedback button in your scripts' menus. Newest first.</p>
+${filters}${cards || `<p class="muted">Nothing yet.</p>`}
+${unread ? postBtn("/feedback", pass, "Mark all read", { act: "readall", f: filter }, "btn2 sm") : ""}`);
+}
+
+async function feedbackPost(req: Request) {
+  const form = await req.formData();
+  const pass = String(form.get("pass") || "");
+  if (!(await adminOk(pass))) return loginPage("Feedback", "/feedback", "Wrong password.");
+  const act = String(form.get("act") || "");
+  const filter = String(form.get("f") || "");
+  const [a, b] = String(form.get("id") || "").split(":").map(Number);
+  if (act === "read" || act === "del") {
+    const key: Deno.KvKey = ["fb", a, b];
+    const cur = (await kv.get<Feedback>(key)).value;
+    if (cur) {
+      if (act === "del") await kv.delete(key);
+      else await kv.set(key, { ...cur, read: true }, { expireIn: 365 * 86400 * 1000 });
+    }
+  } else if (act === "readall") {
+    for await (const e of kv.list<Feedback>({ prefix: ["fb"] })) {
+      if (!e.value.read) await kv.set(e.key, { ...e.value, read: true }, { expireIn: 365 * 86400 * 1000 });
+    }
+  }
+  return feedbackPage(pass, filter);
+}
+
+async function route(req: Request, ip = ""): Promise<Response> {
   const url = new URL(req.url);
   switch (url.pathname) {
     case "/claim": return claim(url);
@@ -1203,6 +1279,14 @@ async function route(req: Request): Promise<Response> {
       if (!(await adminOk(pass))) return loginPage("Games", "/games", "Wrong password.");
       return gamesPage(url, pass);
     }
+    case "/feedback/send": return feedbackIn(req, url, ip || req.headers.get("x-forwarded-for") || "?");
+    case "/feedback": {
+      if (req.method === "POST") return feedbackPost(req);
+      const pass = url.searchParams.get("pass") || "";
+      if (!pass) return loginPage("Feedback", "/feedback");
+      if (!(await adminOk(pass))) return loginPage("Feedback", "/feedback", "Wrong password.");
+      return feedbackPage(pass);
+    }
     case "/admin":
       if (req.method === "POST") return adminPost(req);
       return uploadPage();
@@ -1210,13 +1294,15 @@ async function route(req: Request): Promise<Response> {
   }
 }
 
-Deno.serve(async (req) => {
+Deno.serve(async (req, info) => {
   try {
-    return await route(req);
+    let ip = "";
+    try { ip = (info?.remoteAddr as Deno.NetAddr | undefined)?.hostname || ""; } catch { /* not available */ }
+    return await route(req, ip);
   } catch (e) {
     console.error(e);
     return text("ERR:server error, try again in a moment");
   }
 });
 
-// @coob-end v26
+// @coob-end v27
