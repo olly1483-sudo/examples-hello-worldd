@@ -1,4 +1,13 @@
-// Olly Scripts key server — Deno Deploy (multi-game + owner keys + shared learning + usage stats + key page)
+// coobscripts key server v23 — "the base" (Deno Deploy + Deno KV)
+// Everything v22 did still works the same: keys, getkey, script, free, loader, shared learning, usage, makekey, premium.
+// New in v23:
+//   * the games list lives in the database: add a game on the Games page, no editing of this file
+//   * /games.json lets the loader learn about new games by itself
+//   * uploads read "-- @coob game=… version=…" from the first lines of the script, so they land in the right slot
+//   * cut-off, wrong-slot and much-smaller pastes are stopped (with a "save anyway" button)
+//   * Versions page: what is live, what is waiting as a test copy, the last 5 older versions, one-tap Make live / Put back
+//   * owner keys can run the test copy by adding &ch=test to the script link
+//   * saving and loading a script is all-or-nothing, so nobody gets half an old and half a new script
 const KEY_HOURS = 24;
 const LV_TOKEN = (Deno.env.get("LV_TOKEN") || "").trim();
 const ADMIN_TOKEN = (Deno.env.get("ADMIN_TOKEN") || "").trim();
@@ -9,6 +18,47 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
+const VERSION = "v23";
+const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
+const MAX_CHARS = 400000;      // the biggest script the upload page accepts
+
+function esc(t: unknown) {
+  return String(t ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c] as string));
+}
+
+// password check that takes the same time whatever is typed
+function safeEq(a: string, b: string) {
+  let diff = a.length ^ b.length;
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function adminOk(pass: string) {
+  if (ADMIN_TOKEN && safeEq(pass, ADMIN_TOKEN)) return true;
+  await sleep(400);            // slows down anyone guessing the password
+  return false;
+}
+function isOwnerKey(k: string) {
+  const key = k.trim().toUpperCase();
+  return key !== "" && OWNER_KEYS.includes(key);
+}
+
+// a short fingerprint of a script, so what you uploaded can be matched to what the server holds
+async function sha8(s: string) {
+  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return [...new Uint8Array(d)].slice(0, 4).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function rel(ms: number) {
+  const m = Math.round((Date.now() - ms) / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return m + " min ago";
+  if (m < 1440) return Math.round(m / 60) + " h ago";
+  if (m < 14 * 1440) return Math.round(m / 1440) + " d ago";
+  return new Date(ms).toISOString().slice(0, 10);
+}
+function kb(n: number) { return (n / 1000).toFixed(n < 10000 ? 1 : 0) + " KB"; }
 
 function html(title: string, inner: string) {
   return new Response(
@@ -49,6 +99,16 @@ async function saveChunked(slot: string, content: string) {
   const parts: string[] = [];
   for (let i = 0; i < content.length; i += CHUNK_SIZE) parts.push(content.slice(i, i + CHUNK_SIZE));
   const oldCount = (await kv.get<number>([slot, "count"])).value || 0;
+  if (parts.length <= 12) {
+    // one all-or-nothing write: a player downloading at that moment gets the old script or the new one, never half of each
+    const op = kv.atomic();
+    for (let i = 0; i < parts.length; i++) op.set([slot, "part", i], parts[i]);
+    for (let i = parts.length; i < oldCount; i++) op.delete([slot, "part", i]);
+    op.set([slot, "count"], parts.length);
+    const r = await op.commit();
+    if (!r.ok) throw new Error("the database refused the save, try again");
+    return;
+  }
   for (let i = 0; i < Math.max(oldCount, parts.length); i++) {
     if (i < parts.length) await kv.set([slot, "part", i], parts[i]);
     else await kv.delete([slot, "part", i]);
@@ -57,15 +117,39 @@ async function saveChunked(slot: string, content: string) {
 }
 
 async function loadChunked(slot: string): Promise<string | null> {
-  const count = (await kv.get<number>([slot, "count"])).value;
+  // the count and the first parts are read in ONE snapshot, so an old and a new version can't get mixed
+  const keys: Deno.KvKey[] = [[slot, "count"]];
+  for (let i = 0; i < 9; i++) keys.push([slot, "part", i]);
+  const first = await kv.getMany(keys);
+  const count = first[0].value as number | null;
   if (!count) return null;
   let out = "";
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < count && i < 9; i++) {
+    const v = first[1 + i].value as string | null;
+    if (v == null) return null;
+    out += v;
+  }
+  for (let i = 9; i < count; i++) {          // very long scripts: the rest one by one
     const p = await kv.get<string>([slot, "part", i]);
     if (p.value == null) return null;
     out += p.value;
   }
   return out;
+}
+
+async function deleteChunked(slot: string) {
+  const count = (await kv.get<number>([slot, "count"])).value || 0;
+  for (let i = 0; i < count; i++) await kv.delete([slot, "part", i]);
+  await kv.delete([slot, "count"]);
+}
+
+// what a player (or the owner testing) is served for a slot. Only owner keys ever see the test copy.
+async function serveSlot(slot: string, wantTest: boolean): Promise<string | null> {
+  if (wantTest) {
+    const t = await loadChunked(slot + "~test");
+    if (t) return t;
+  }
+  return await loadChunked(slot);
 }
 
 async function verifyHash(hash: string) {
@@ -142,10 +226,11 @@ async function script(url: URL) {
   if (!key || !id) return text("ERR:missing key");
 
   const slot = game ? "script_" + game : "script";
+  const wantTest = url.searchParams.get("ch") === "test";
 
   if (OWNER_KEYS.includes(key)) {
     await trackRun(game, id, true);
-    const s = await loadChunked(slot);
+    const s = await serveSlot(slot, wantTest);
     return text(s || `ERR:no script uploaded for ${game || "this game"} yet`);
   }
 
@@ -185,14 +270,16 @@ const FREE_GAMES = ["universal", "ui"];
 async function free(url: URL) {
   const id = (url.searchParams.get("id") || "").trim().slice(0, 20);
   const game = (url.searchParams.get("game") || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
-  if (!FREE_GAMES.includes(game)) return text("ERR:that script isn't keyless");
+  if (!FREE_GAMES.includes(game) && !(await getGame(game))?.free) return text("ERR:that script isn't keyless");
   if (id && /^[0-9]+$/.test(id) && game !== "ui") await trackRun(game, id, false);
-  const s = await loadChunked("script_" + game);
+  const wantTest = url.searchParams.get("ch") === "test" && isOwnerKey(url.searchParams.get("key") || "");
+  const s = await serveSlot("script_" + game, wantTest);
   return text(s || `ERR:no script uploaded for ${game} yet`);
 }
 
-async function loader() {
-  const s = await loadChunked("loader");
+async function loader(url: URL) {
+  const wantTest = url.searchParams.get("ch") === "test" && isOwnerKey(url.searchParams.get("key") || "");
+  const s = await serveSlot("loader", wantTest);
   return text(s || "warn('loader not uploaded')");
 }
 
@@ -375,28 +462,102 @@ async function mtlPull() {
   return new Response(body, { headers: { "content-type": "application/json" } });
 }
 
-// ── usage dashboard ───────────────────────────────────────────────────
-const GAME_NAMES: Record<string, string> = {
-  medieval: "Medieval Life",
-  wordrush: "Word Rush",
-  wordbattle: "Word Battle",
-  dso: "Don't Say The Obvious",
-  hid: "Hide In Drawings",
-  mtl: "Make The Logo",
-  ctw: "Connect the Words",
-  coins: "Collect 1 Million Coins",
-  bugs: "Clean The Bugs",
-  shred: "Shred The Cash",
-  universal: "Universal (keyless)",
-  pd: "Puzzle Duels",
-  ftw: "Finish The Word",
-};
-function gameName(slot: string) { return GAME_NAMES[slot] || slot; }
+// ── the games list ────────────────────────────────────────────────────
+// Games live in the database now: add or change one on the Games page, no editing of this file.
+// The list below is only what the server starts with (so nothing is lost the first time v23 runs).
+// "rules" is how the loader recognises the game once the player is inside it:
+//   one line = one way to recognise it (any line matching is enough); "+" joins things that must ALL be there.
+//   gameid:123 · placeid:123 · RS>Folder>Thing (ReplicatedStorage) · WS>… (workspace) · PG>… (your PlayerGui)
+//   a step can be **Name (search everywhere below) or ~text (any child whose name contains text)
+type Game = { id: string; name: string; link?: string; rules?: string; free?: boolean; at?: number };
+const SEED_GAMES: Game[] = [
+  { id: "wordrush", name: "Word Rush", link: "https://direct-link.net/10547788/gyBw3vHFJ871",
+    rules: "RS>GTC_Remotes" },
+  { id: "wordbattle", name: "Word Battle", link: "https://link-center.net/10547788/xbvK1oKIHsyh",
+    rules: "WS>MatchmakingFolders + RS>Framework" },
+  { id: "dso", name: "Don't Say The Obvious", link: "https://link-target.net/10547788/tfp3YwhBKKoT",
+    rules: "RS>Remotes>TableReveal + RS>Remotes>SubmitAnswer" },
+  { id: "hid", name: "Hide In Drawings", link: "https://direct-link.net/10547788/B186RRxQ8D6I",
+    rules: "RS>shared/network@GlobalEvents>moveCutout" },
+  { id: "mtl", name: "Make The Logo", link: "https://link-target.net/10547788/k2fwkPsrwmtQ",
+    rules: "PG>Gameplay>minigame\nPG>Gameplay>**canvas\nPG>Gameplay>**Pieces" },
+  { id: "ctw", name: "Connect the Words", link: "https://link-target.net/10547788/G8UQJC5Sy5ZV",
+    rules: "PG>NewRoundUI\nRS>~bridgenet + RS>RemoteEvents>ReplicaSet" },
+  { id: "coins", name: "Collect 1 Million Coins", link: "https://link-center.net/10547788/qHrlm8WScylM",
+    rules: "placeid:104925314500500\nRS>Remotes>CoinPickup + RS>Remotes>CoinPileSnapshot" },
+  { id: "bugs", name: "Clean The Bugs", link: "https://link-target.net/10547788/LtKpBUCB7bF5",
+    rules: "gameid:10773059991\nRS>CTB>Remotes>ToolAction\nRS>CTB>Remotes>ReturnToLobby" },
+  { id: "shred", name: "Shred The Cash", link: "https://direct-link.net/10547788/BONsmXW2q35h",
+    rules: "gameid:10772951756\nRS>Remotes>PileSnapshot + RS>Remotes>UpgradeRequest" },
+  { id: "pd", name: "Puzzle Duels", link: "https://link-center.net/10547788/vKjXkPkPoqFR",
+    rules: "gameid:10329995185\nRS>DuelRemotes>ReportFinish + RS>MinigameRegistry" },
+  { id: "ftw", name: "Finish The Word", link: "https://direct-link.net/10547788/xEY5rDtUBZMW",
+    rules: "gameid:10189903609\nplaceid:91704854174760\nWS>Meta>Tables + RS>Services>Communication" },
+  { id: "universal", name: "Universal (keyless)", free: true },
+  { id: "ui", name: "Shared menu", free: true },
+  { id: "medieval", name: "Medieval Life" },
+];
+
+let gamesCache: { at: number; list: Game[] } | null = null;
+function gamesChanged() { gamesCache = null; }
+
+async function allGames(): Promise<Game[]> {
+  if (gamesCache && Date.now() - gamesCache.at < 30000) return gamesCache.list;
+  const byId = new Map<string, Game>();
+  for (const g of SEED_GAMES) byId.set(g.id, { ...g });
+  const extra: Game[] = [];
+  try {
+    for await (const e of kv.list<Game>({ prefix: ["game"] })) {
+      const g = e.value;
+      if (!g || !g.id) continue;
+      if (byId.has(g.id)) byId.set(g.id, { ...byId.get(g.id)!, ...g });
+      else extra.push(g);
+    }
+  } catch { /* the database hiccuped: the built-in list still works */ }
+  extra.sort((a, b) => (a.at || 0) - (b.at || 0));
+  const list = [...byId.values(), ...extra];
+  gamesCache = { at: Date.now(), list };
+  nameCache = Object.fromEntries(list.map((g) => [g.id, g.name]));
+  return list;
+}
+
+async function getGame(id: string): Promise<Game | undefined> {
+  if (!id) return undefined;
+  const rec = (await kv.get<Game>(["game", id])).value;
+  const seed = SEED_GAMES.find((g) => g.id === id);
+  if (rec && seed) return { ...seed, ...rec };
+  return rec || seed;
+}
+
+// ── usage dashboard names ─────────────────────────────────────────────
+let nameCache: Record<string, string> = Object.fromEntries(SEED_GAMES.map((g) => [g.id, g.name]));
+function gameName(slot: string) { return nameCache[slot] || slot; }
+
+// ── detection rules ───────────────────────────────────────────────────
+function ruleLines(text: string): string[] {
+  return String(text || "").split("\n").map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
+}
+const TERM_RE = /^(gameid:\d{1,16}|placeid:\d{1,16}|(RS|WS|PG)(>[^>+]{1,70}){1,8})$/i;
+function checkRules(text: string): string | null {
+  const lines = ruleLines(text);
+  if (lines.length > 12) return "Too many rule lines (the most is 12).";
+  for (const ln of lines) {
+    const terms = ln.split("+").map((s) => s.trim());
+    if (terms.length > 6) return `Too many “+” parts on the line: ${ln}`;
+    for (const t of terms) {
+      if (!TERM_RE.test(t)) {
+        return `I can't read “${t}”. Use gameid:123, placeid:123, or a path like RS>Remotes>Name (RS = ReplicatedStorage, WS = workspace, PG = PlayerGui).`;
+      }
+    }
+  }
+  return null;
+}
 
 async function statsPage(url: URL) {
-  if (!ADMIN_TOKEN || url.searchParams.get("pass") !== ADMIN_TOKEN) {
+  if (!ADMIN_TOKEN || !safeEq(url.searchParams.get("pass") || "", ADMIN_TOKEN)) {
     return html("Usage", `<p style="color:#999">Add <code>?pass=YOURPASSWORD</code> to the address.</p>`);
   }
+  await allGames();
   const days: string[] = [];
   for (let i = 0; i < 7; i++) days.push(dayStamp(new Date(Date.now() - i * 86400000)));
 
@@ -460,28 +621,15 @@ async function statsPage(url: URL) {
 }
 
 // ── key page (a normal page with a button, not a redirect — for ScriptBlox) ──
-const KEY_LINKS: Record<string, string> = {
-  wordrush: "https://direct-link.net/10547788/gyBw3vHFJ871",
-  wordbattle: "https://link-center.net/10547788/xbvK1oKIHsyh",
-  dso: "https://link-target.net/10547788/tfp3YwhBKKoT",
-  hid: "https://direct-link.net/10547788/B186RRxQ8D6I",
-  mtl: "https://link-target.net/10547788/k2fwkPsrwmtQ",
-  ctw: "https://link-target.net/10547788/G8UQJC5Sy5ZV",
-  coins: "https://link-center.net/10547788/qHrlm8WScylM",
-  bugs: "https://link-target.net/10547788/LtKpBUCB7bF5",
-  shred: "https://direct-link.net/10547788/BONsmXW2q35h",
-  pd: "https://link-center.net/10547788/vKjXkPkPoqFR",
-  ftw: "https://direct-link.net/10547788/xEY5rDtUBZMW",
-};
-
-function getKeyPage(url: URL) {
+async function getKeyPage(url: URL) {
   const game = (url.searchParams.get("game") || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  const link = KEY_LINKS[game];
-  if (link === "") return html("Get your key — " + gameName(game), `<p style="color:#999">The key link for this game is coming very soon. Check the Discord.</p>`);
+  const g = await getGame(game);
+  const link = g ? g.link : undefined;
+  if (link === "") return html("Get your key — " + esc(gameName(game)), `<p style="color:#999">The key link for this game is coming very soon. Check the Discord.</p>`);
   if (!link) return html("Get your key", `<p style="color:#999">Unknown game.</p>`);
-  return html("Get your key — " + gameName(game),
+  return html("Get your key — " + esc(gameName(game)),
     `<p style="max-width:460px;margin:0 auto 18px;line-height:1.5;color:#bbb">Tap the button, finish the steps, and your key appears at the end.</p>
-<p><a href="${link}" style="display:inline-block;padding:14px 26px;border-radius:12px;background:${GOLD};color:#10101a;font-weight:700;font-size:16px;text-decoration:none">Get key</a></p>
+<p><a href="${esc(link)}" style="display:inline-block;padding:14px 26px;border-radius:12px;background:${GOLD};color:#10101a;font-weight:700;font-size:16px;text-decoration:none">Get key</a></p>
 <p style="color:#999">Then paste it into the script menu and tap Run.</p>`);
 }
 
@@ -489,7 +637,7 @@ function getKeyPage(url: URL) {
 const GIFT_HOURS = 48;
 async function makeKeyPage(url: URL) {
   const pass = url.searchParams.get("pass") || "";
-  if (!ADMIN_TOKEN || pass !== ADMIN_TOKEN) return html("Not found", "");
+  if (!ADMIN_TOKEN || !safeEq(pass, ADMIN_TOKEN)) return html("Not found", "");
   if (url.searchParams.get("go") !== "1") {
     return html("Make a key",
       `<p style="color:#bbb">Makes a key that lasts ${GIFT_HOURS} hours on one device.</p>
@@ -508,7 +656,7 @@ async function makeKeyPage(url: URL) {
 // ── private page: lifetime PREMIUM keys (one Roblox account each, never expire) ──
 async function premiumPage(url: URL) {
   const pass = url.searchParams.get("pass") || "";
-  if (!ADMIN_TOKEN || pass !== ADMIN_TOKEN) return html("Not found", "");
+  if (!ADMIN_TOKEN || !safeEq(pass, ADMIN_TOKEN)) return html("Not found", "");
   const p = encodeURIComponent(pass);
   const esc = (t: string) => t.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c] as string));
   let made = "";
@@ -543,71 +691,450 @@ async function premiumPage(url: URL) {
 ${rows ? `<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px">${rows}</table></div>` : `<p style="color:#999">None yet.</p>`}`);
 }
 
-// ── admin ─────────────────────────────────────────────────────────────
-function adminPage(msgText = "") {
+// ── admin: upload, test copy, versions, games ─────────────────────────
+type Meta = { v: string; n: number; size: number; hash: string; at: number; game: string; name: string; note?: string };
+type HistMeta = Meta & { h: number; replacedAt: number };
+type Header = { game: string; version: string; name: string };
+
+const KEYWORDS = new Set(["and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
+  "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while", "continue"]);
+
+// "-- @coob game=bugs version=29 name="Clean The Bugs"" near the top of a script says which slot it belongs to
+function parseHeader(src: string): Header | null {
+  const lines = src.slice(0, 6000).split("\n").slice(0, 60);
+  for (const ln of lines) {
+    const m = ln.match(/^\s*--+\s*@coob\s+(.*)$/);
+    if (!m) continue;
+    const out: Record<string, string> = {};
+    const re = /(\w+)=("([^"]*)"|[^\s"]+)/g;
+    let x: RegExpExecArray | null;
+    while ((x = re.exec(m[1]))) out[x[1].toLowerCase()] = x[3] !== undefined ? x[3] : x[2];
+    const game = (out.game || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!game) continue;
+    return { game, version: (out.version || "").slice(0, 24), name: (out.name || "").slice(0, 80) };
+  }
+  return null;
+}
+function hasEndMarker(src: string) { return /@coob-end\s*$/.test(src.slice(-300)); }
+function slotForGame(game: string) { return game === "loader" ? "loader" : game === "medieval" ? "script" : "script_" + game; }
+function slotGameId(slot: string) { return slot === "loader" ? "loader" : slot === "script" ? "medieval" : slot.replace(/^script_/, ""); }
+
+// A rough "does every function/if/do have its end" count, written for the checks below.
+// It skips comments and strings. Not a full parser: it is a safety net against a cut-off paste.
+function luaBalance(src: string): { depth: number; low: number } {
+  const n = src.length;
+  const EXPR_PREV = new Set(["=", "(", "{", ",", "return", "..", "+", "-", "*", "/", "%", "^", "<", ">", "[", "#", "and", "or", "not", "in", "~"]);
+  let i = 0, depth = 0, low = 0, prev = "";
+  const longOpen = (at: number) => /^\[(=*)\[/.exec(src.slice(at, at + 24));
+  while (i < n) {
+    const c = src[i];
+    if (c === "-" && src[i + 1] === "-") {
+      const m = /^--\[(=*)\[/.exec(src.slice(i, i + 26));
+      if (m) { const j = src.indexOf("]" + m[1] + "]", i + m[0].length); i = j < 0 ? n : j + m[1].length + 2; }
+      else { const j = src.indexOf("\n", i); i = j < 0 ? n : j + 1; }
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") {
+      i++;
+      while (i < n && src[i] !== c) {
+        if (src[i] === "\\") i++;
+        else if (src[i] === "\n" && c !== "`") break;
+        i++;
+      }
+      i++; prev = "str"; continue;
+    }
+    if (c === "[") {
+      const m = longOpen(i);
+      if (m) {
+        const j = src.indexOf("]" + m[1] + "]", i + m[0].length);
+        i = j < 0 ? n : j + m[1].length + 2; prev = "str"; continue;
+      }
+      prev = "["; i++; continue;
+    }
+    if (c === " " || c === "\t" || c === "\n" || c === "\r") { i++; continue; }
+    if (/[A-Za-z_]/.test(c)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_]/.test(src[j])) j++;
+      const w = src.slice(i, j);
+      i = j;
+      if (prev === "." || prev === ":") { prev = "name"; continue; }     // a field called "end" is not an end
+      if (w === "function" || w === "do" || w === "repeat") depth++;
+      else if (w === "if") { if (!EXPR_PREV.has(prev)) depth++; }        // "x = if a then b else c" has no end
+      else if (w === "end" || w === "until") { depth--; if (depth < low) low = depth; }
+      prev = KEYWORDS.has(w) ? w : "name";
+      continue;
+    }
+    if (c >= "0" && c <= "9") {
+      let j = i + 1;
+      while (j < n && /[0-9A-Za-z_]/.test(src[j])) j++;
+      i = j; prev = "num"; continue;
+    }
+    if (c === ".") {
+      if (src[i + 1] === "." && src[i + 2] === ".") { prev = "..."; i += 3; }
+      else if (src[i + 1] === ".") { prev = ".."; i += 2; }
+      else { prev = "."; i++; }
+      continue;
+    }
+    prev = c; i++;
+  }
+  return { depth, low };
+}
+
+// ── saving what was uploaded ──────────────────────────────────────────
+async function readMeta(slot: string, test = false) {
+  return (await kv.get<Meta>([test ? "tmeta" : "meta", slot])).value;
+}
+async function audit(action: string, slot: string, info: string) {
+  await kv.set(["audit", Date.now(), Math.floor(Math.random() * 1e6)], { action, slot, info, at: Date.now() },
+    { expireIn: 90 * 86400 * 1000 });
+}
+
+async function pushHistory(slot: string) {
+  const content = await loadChunked(slot);
+  if (!content) return;
+  const meta = await readMeta(slot) ||
+    { v: "", n: 0, size: content.length, hash: await sha8(content.trimEnd()), at: Date.now(), game: slotGameId(slot), name: "" };
+  const h = ((await kv.get<number>(["hcount", slot])).value || 0) + 1;
+  await kv.set(["hcount", slot], h);
+  await saveChunked(`${slot}~h${h}`, content);
+  await kv.set(["hist", slot, h], { ...meta, h, replacedAt: Date.now() });
+  const all: HistMeta[] = [];
+  for await (const e of kv.list<HistMeta>({ prefix: ["hist", slot] })) all.push(e.value);
+  all.sort((a, b) => a.h - b.h);
+  while (all.length > HISTORY_KEEP) {
+    const old = all.shift()!;
+    await deleteChunked(`${slot}~h${old.h}`);
+    await kv.delete(["hist", slot, old.h]);
+  }
+}
+
+async function publishLive(slot: string, content: string, meta: Meta, action: string) {
+  const prev = await readMeta(slot);
+  if (!prev || prev.hash !== meta.hash) await pushHistory(slot);   // same script again: nothing to keep
+  await saveChunked(slot, content);
+  const m: Meta = { ...meta, n: (prev?.n || 0) + 1 };
+  await kv.set(["meta", slot], m);
+  await audit(action, slot, `${m.v || "no version"} · ${m.size} chars · ${m.hash}`);
+  return m;
+}
+async function publishTest(slot: string, content: string, meta: Meta) {
+  await saveChunked(slot + "~test", content);
+  await kv.set(["tmeta", slot], meta);
+  await audit("test", slot, `${meta.v || "no version"} · ${meta.size} chars · ${meta.hash}`);
+}
+async function dropTest(slot: string) {
+  await deleteChunked(slot + "~test");
+  await kv.delete(["tmeta", slot]);
+}
+
+// ── pages ─────────────────────────────────────────────────────────────
+function shell(title: string, body: string, wide = false) {
   return new Response(
-    `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<body style="background:${BG};color:#eee;font-family:system-ui,sans-serif;padding:24px 16px;max-width:600px;margin:0 auto">
-<h2 style="color:${GOLD}">Upload</h2>
-${msgText ? `<p style="color:${GOLD}">${msgText}</p>` : ""}
-<form method="POST" action="/admin">
-<label>Password<br><input type="password" name="pass" style="width:100%;padding:10px;margin:6px 0 16px;border-radius:8px;border:0" required></label><br>
-<label>Which slot<br>
-<select name="slot" style="width:100%;padding:10px;margin:6px 0 8px;border-radius:8px">
-<option value="script">script — Medieval Life (cake farm)</option>
-<option value="script_wordrush">script_wordrush — Word Rush</option>
-<option value="script_wordbattle">script_wordbattle — Word Battle</option>
-<option value="script_dso">script_dso — Don't Say The Obvious</option>
-<option value="script_hid">script_hid — Hide In Drawings</option>
-<option value="script_mtl">script_mtl — Make The Logo</option>
-<option value="script_ctw">script_ctw — Connect the Words</option>
-<option value="script_coins">script_coins — Collect 1 Million Coins</option>
-<option value="script_bugs">script_bugs — Clean The Bugs</option>
-<option value="script_shred">script_shred — Shred The Cash</option>
-<option value="script_universal">script_universal — Universal (keyless)</option>
-<option value="script_pd">script_pd — Puzzle Duels</option>
-<option value="script_ftw">script_ftw — Finish The Word</option>
-<option value="loader">loader — the loader everyone runs</option>
-</select></label><br>
-<label style="color:#999;font-size:13px">Or type a new slot (for future games, e.g. script_mygame)<br>
-<input name="custom" style="width:100%;padding:10px;margin:6px 0 16px;border-radius:8px;border:0" placeholder="leave empty to use the dropdown"></label><br>
-<label>Paste the full code below<br>
-<textarea name="content" rows="14" style="width:100%;padding:10px;margin:6px 0 16px;border-radius:8px;font-family:monospace;font-size:13px" required></textarea></label><br>
-<button type="submit" style="padding:14px 24px;border:0;border-radius:10px;background:${GOLD};font-weight:700;font-size:16px;width:100%">Save</button>
-</form>
-<p style="margin-top:22px"><a href="/stats" style="color:${GOLD}">View usage stats →</a></p>
-</body>`,
-    { headers: { "content-type": "text/html; charset=utf-8" } },
+    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${esc(title)}</title>
+<style>
+body{background:${BG};color:#eee;font-family:system-ui,sans-serif;margin:0;padding:22px 14px}
+.w{max-width:${wide ? 900 : 640}px;margin:0 auto}
+h2{color:${GOLD};margin:0 0 12px}h3{color:${GOLD};font-size:15px;margin:22px 0 8px}
+a{color:${GOLD}}
+.card{background:#171724;border:1px solid #2a2a3a;border-radius:12px;padding:12px 14px;margin:10px 0}
+.muted{color:#999;font-size:13px}.ok{color:#7ddc8a}.warn{color:#ffcf5a}.bad{color:#ff8a8a}
+input,select,textarea{width:100%;box-sizing:border-box;padding:10px;margin:6px 0 12px;border-radius:8px;border:1px solid #3a3a4a;background:#15151f;color:#eee;font:inherit}
+input.inl{width:auto;margin:0 6px 0 0}
+textarea{font-family:monospace;font-size:13px}
+button,.btn{display:inline-block;padding:10px 16px;border:0;border-radius:10px;background:${GOLD};color:#10101a;font-weight:700;font-size:14px;cursor:pointer;text-decoration:none}
+button.sm{padding:6px 11px;font-size:13px;border-radius:8px}
+.btn2{background:#2a2a3a;color:#eee}.danger{background:#6b2a2a;color:#fff}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+form.inline{display:inline}
+code{background:#1c1c28;padding:1px 5px;border-radius:5px;word-break:break-all}
+pre{background:#12121b;border:1px solid #2a2a3a;border-radius:8px;padding:10px;white-space:pre-wrap;word-break:break-all;font-size:12px}
+</style><body><div class="w">${body}</div></body>`,
+    { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } },
   );
+}
+
+function hidden(name: string, value: string) { return `<input type="hidden" name="${esc(name)}" value="${esc(value)}">`; }
+function postBtn(action: string, pass: string, label: string, fields: Record<string, string> = {}, cls = "btn2 sm", confirmText = "") {
+  const inner = hidden("pass", pass) + Object.entries(fields).map(([k, v]) => hidden(k, v)).join("");
+  return `<form class="inline" method="POST" action="${action}"${confirmText ? ` onsubmit="return confirm(${esc(JSON.stringify(confirmText))})"` : ""}>${inner}<button class="${cls}">${esc(label)}</button></form>`;
+}
+function navBar(pass: string) {
+  return `<div class="row" style="margin-bottom:14px">${postBtn("/admin", pass, "Upload", { act: "page" }, "btn2 sm")}${postBtn("/versions", pass, "Versions", {}, "btn2 sm")}${postBtn("/games", pass, "Games", {}, "btn2 sm")}<a class="btn btn2 sm" href="/stats?pass=${encodeURIComponent(pass)}">Usage</a></div>`;
+}
+
+function loginPage(title: string, action: string, flash = "") {
+  return shell(title, `<h2>${esc(title)}</h2>${flash ? `<p class="bad">${esc(flash)}</p>` : ""}
+<form method="POST" action="${action}"><label>Password<input type="password" name="pass" required autofocus></label>
+<button>Open</button></form>`);
+}
+
+type UploadView = {
+  pass?: string; msg?: string; bad?: boolean; problems?: string[]; notes?: string[];
+  pending?: { slot: string; channel: string; content: string };
+  done?: { slot: string; channel: string; meta: Meta; replaced?: Meta; forced: boolean };
+};
+
+async function uploadPage(v: UploadView = {}) {
+  const games = await allGames();
+  const pass = v.pass || "";
+  let top = "";
+  if (v.msg) top += `<p class="${v.bad ? "bad" : "ok"}">${esc(v.msg)}</p>`;
+  if (v.done) {
+    const d = v.done;
+    const who = d.meta.name || gameName(d.meta.game) || d.slot;
+    top += `<div class="card"><b class="ok">${d.channel === "test" ? "Saved as TEST" : "Saved — LIVE"}</b>${d.forced ? ` <span class="warn">(saved anyway)</span>` : ""}<br>
+${esc(who)} ${d.meta.v ? "v" + esc(d.meta.v) : "(no version written in the script)"} → slot <code>${esc(d.slot)}</code><br>
+<span class="muted">${kb(d.meta.size)} · fingerprint <code>${esc(d.meta.hash)}</code>${d.replaced ? ` · replaced ${d.replaced.v ? "v" + esc(d.replaced.v) : "the old one"} (kept in Versions)` : ""}</span>
+${d.channel === "test" ? `<p class="muted" style="margin:10px 0 6px">Only owner keys get this copy (add <code>&amp;ch=test</code> to the script link). When it works:</p>${pass ? postBtn("/admin", pass, "Make it live", { act: "promote", slot: d.slot }, "sm", "Make this the version everyone gets?") : ""}` : ""}</div>`;
+  }
+  if (v.notes && v.notes.length) top += `<div class="card warn">${v.notes.map((n) => `• ${esc(n)}`).join("<br>")}</div>`;
+  if (v.problems && v.problems.length && v.pending) {
+    const p = v.pending;
+    top += `<div class="card"><b class="bad">Not saved yet — please check:</b><br>${v.problems.map((x) => `• ${esc(x)}`).join("<br>")}
+<form method="POST" action="/admin" style="margin-top:12px">${hidden("act", "save")}${hidden("pass", pass)}${hidden("slot", p.slot)}${hidden("channel", p.channel)}${hidden("force", "1")}
+<textarea name="content" hidden>\n${esc(p.content)}</textarea>
+<div class="row"><button class="danger sm">Save it anyway</button><span class="muted">or fix the script and paste it again below</span></div></form></div>`;
+  }
+  const opts = [`<option value="auto">Auto — read it from the script's first lines (best)</option>`,
+    `<option value="loader">loader — the loader everyone runs</option>`,
+    ...games.map((g) => `<option value="script_${esc(g.id)}">script_${esc(g.id)} — ${esc(g.name)}</option>`)].join("");
+  return shell("Upload", `<h2>Upload</h2>${top}
+<form method="POST" action="/admin">${hidden("act", "save")}
+<label>Password<input type="password" name="pass" ${pass ? `value="${esc(pass)}"` : "required"}></label>
+<label>Which slot<select name="slot">${opts}</select></label>
+<label class="muted">Or type a new slot (for a game that isn't on the Games page yet)<input name="custom" placeholder="leave empty to use the choice above"></label>
+<div class="row" style="margin-bottom:10px"><label><input class="inl" type="radio" name="channel" value="live" checked>Live now (everyone)</label>
+<label><input class="inl" type="radio" name="channel" value="test">Test copy (owner keys only)</label></div>
+<label>Paste the full code<textarea name="content" rows="12" required></textarea></label>
+<button style="width:100%">Save</button></form>
+<p style="margin-top:22px" class="row"><a href="/versions">Versions</a> · <a href="/games">Games</a> · <a href="/stats">Usage</a></p>`);
+}
+
+async function adminSave(form: FormData) {
+  const pass = String(form.get("pass") || "");
+  if (!(await adminOk(pass))) return uploadPage({ msg: "Wrong password.", bad: true });
+  const custom = String(form.get("custom") || "").trim().toLowerCase();
+  const choice = custom || String(form.get("slot") || "auto");
+  const channel = String(form.get("channel") || "live") === "test" ? "test" : "live";
+  const force = String(form.get("force") || "") === "1";
+  const content = String(form.get("content") || "").replace(/\r\n/g, "\n").replace(/^﻿/, "");
+  if (!content.trim()) return uploadPage({ pass, msg: "Nothing pasted.", bad: true });
+  if (content.length > MAX_CHARS) return uploadPage({ pass, msg: `That is ${content.length} characters; the limit is ${MAX_CHARS}.`, bad: true });
+
+  const header = parseHeader(content);
+  const derived = header ? slotForGame(header.game) : "";
+  const slot = choice === "auto" ? derived : choice;
+  if (!slot) return uploadPage({ pass, bad: true, msg: "I can't tell which slot this belongs to: the script has no “-- @coob game=…” line at the top. Pick the slot yourself." });
+  if (!SLOT_RE.test(slot)) return uploadPage({ pass, bad: true, msg: `Invalid slot “${slot}”. Use loader, script, or script_name.` });
+
+  const liveMeta = await readMeta(slot);
+  const oldLen = liveMeta ? liveMeta.size : ((await loadChunked(slot)) || "").length;
+  const problems: string[] = [], notes: string[] = [];
+  if (derived && derived !== slot) problems.push(`The script's first lines say it is for “${header!.game}” (slot ${derived}) but you picked ${slot}. Saving it there would replace the wrong script.`);
+  if (header && !hasEndMarker(content)) problems.push("The script has a header but is missing its last line (“-- @coob-end”), so it looks cut off. The paste may have been shortened.");
+  if (/^\s*```/.test(content) || /```\s*$/.test(content)) problems.push("The text starts or ends with ``` — that's a chat code fence, not code. Copy only the code.");
+  const bal = luaBalance(content);
+  if (bal.depth > 0) problems.push(`The code doesn't balance: ${bal.depth} “function/if/do” never get an “end”. Either an end is missing or the text is cut off.`);
+  else if (bal.depth < 0 || bal.low < 0) problems.push("The code doesn't balance: there is an extra “end” somewhere.");
+  if (oldLen > 2000 && content.length < oldLen * 0.6) problems.push(`This is much smaller than the one it replaces (${oldLen} → ${content.length} characters).`);
+  if (!header) notes.push("No “-- @coob” header line, so I couldn't check the slot, the version or a cut-off paste.");
+  if (header && header.game !== "loader" && !(await getGame(header.game))) notes.push(`“${header.game}” isn't on the Games page yet, so nobody can get a key for it and the loader can't recognise it.`);
+  if (channel === "live" && header?.version && liveMeta?.v && header.version === liveMeta.v && liveMeta.hash !== (await sha8(content.trimEnd()))) {
+    notes.push(`The live version is already v${liveMeta.v} but this is different code — did you forget to change the version number?`);
+  }
+
+  if (problems.length && !force) return uploadPage({ pass, problems, notes, pending: { slot, channel, content } });
+
+  const meta: Meta = {
+    v: header?.version || "", n: 0, size: content.length, hash: await sha8(content.trimEnd()),
+    at: Date.now(), game: header?.game || slotGameId(slot), name: header?.name || "",
+  };
+  if (channel === "test") await publishTest(slot, content, meta);
+  else await publishLive(slot, content, meta, force && problems.length ? "save (forced)" : "save");
+  return uploadPage({ pass, notes, done: { slot, channel, meta, replaced: liveMeta, forced: force && problems.length > 0 } });
 }
 
 async function adminPost(req: Request) {
   try {
     const form = await req.formData();
+    const act = String(form.get("act") || "save");
+    if (act === "save") return await adminSave(form);
     const pass = String(form.get("pass") || "");
-    const custom = String(form.get("custom") || "").trim().toLowerCase();
-    const slot = custom || String(form.get("slot") || "");
-    const content = String(form.get("content") || "");
-
-    if (!ADMIN_TOKEN || pass !== ADMIN_TOKEN) return adminPage("Wrong password.");
-    if (!SLOT_RE.test(slot)) return adminPage(`Invalid slot "${slot}". Use loader, script, or script_name.`);
-    if (!content.trim()) return adminPage("Nothing pasted.");
-
-    await saveChunked(slot, content);
-    return adminPage(`Saved ${slot} — ${content.length} characters.`);
+    if (!(await adminOk(pass))) return uploadPage({ msg: "Wrong password.", bad: true });
+    if (act === "page") return uploadPage({ pass });
+    const slot = String(form.get("slot") || "");
+    if (!SLOT_RE.test(slot)) return versionsPage(pass, `Invalid slot “${slot}”.`, true);
+    if (act === "promote") {
+      const content = await loadChunked(slot + "~test");
+      const tm = await readMeta(slot, true);
+      if (!content || !tm) return versionsPage(pass, "There is no test copy to make live.", true);
+      const m = await publishLive(slot, content, { ...tm, at: Date.now() }, "promote");
+      await dropTest(slot);
+      return versionsPage(pass, `${gameName(slotGameId(slot))} ${m.v ? "v" + m.v : ""} is now live (fingerprint ${m.hash}).`);
+    }
+    if (act === "deltest") {
+      await dropTest(slot);
+      await audit("delete test", slot, "");
+      return versionsPage(pass, "Test copy deleted.");
+    }
+    if (act === "restore") {
+      const h = Number(form.get("h"));
+      const hm = (await kv.get<HistMeta>(["hist", slot, h])).value;
+      const content = await loadChunked(`${slot}~h${h}`);
+      if (!hm || !content) return versionsPage(pass, "That old version is gone.", true);
+      const m = await publishLive(slot, content, { ...hm, at: Date.now(), note: "restored" }, "restore");
+      return versionsPage(pass, `Put back ${m.v ? "v" + m.v : "the older version"} (fingerprint ${m.hash}).`);
+    }
+    return versionsPage(pass, "Unknown action.", true);
   } catch (e) {
-    return adminPage(`ERROR: ${e instanceof Error ? e.message : String(e)}`);
+    return shell("Error", `<h2>Error</h2><p class="bad">${esc(e instanceof Error ? e.message : String(e))}</p><p><a href="/admin">Back</a></p>`);
   }
 }
 
-Deno.serve(async (req) => {
+async function versionsPage(pass: string, flash = "", bad = false) {
+  const games = await allGames();
+  const slots = new Set<string>(["loader", "script"]);
+  for (const g of games) slots.add("script_" + g.id);
+  for await (const e of kv.list({ prefix: ["meta"] })) slots.add(String(e.key[1]));
+  for await (const e of kv.list({ prefix: ["tmeta"] })) slots.add(String(e.key[1]));
+  const order = (s: string) => (s === "loader" ? "0" : s === "script_ui" ? "1" : "2" + s);
+  const cards: string[] = [];
+  for (const slot of [...slots].sort((a, b) => order(a).localeCompare(order(b)))) {
+    const live = await readMeta(slot);
+    const test = await readMeta(slot, true);
+    const count = (await kv.get<number>([slot, "count"])).value || 0;
+    if (!live && !test && !count) continue;
+    const id = slotGameId(slot);
+    const g = games.find((x) => x.id === id);
+    const title = slot === "loader" ? "Loader (everyone runs this)" : (g ? g.name : id);
+    const warn: string[] = [];
+    if (g && !g.free && id !== "medieval" && g.link === undefined) warn.push("no key link yet (Games page)");
+    if (g && !g.free && id !== "medieval" && !(g.rules || "").trim()) warn.push("no detection rules, so the loader can't pick this game");
+    const liveLine = live
+      ? `<b class="ok">LIVE</b> ${live.v ? "v" + esc(live.v) : "<span class='warn'>no version in the script</span>"} · ${kb(live.size)} · <code>${esc(live.hash)}</code> · ${rel(live.at)}`
+      : count ? `<b class="ok">LIVE</b> <span class="muted">uploaded before v23 — no version info</span>` : `<span class="muted">nothing live</span>`;
+    const testLine = test
+      ? `<br><b class="warn">TEST</b> ${test.v ? "v" + esc(test.v) : "no version"} · ${kb(test.size)} · <code>${esc(test.hash)}</code> · ${rel(test.at)}
+<span class="row" style="display:inline-flex;margin-left:6px">${postBtn("/admin", pass, "Make live", { act: "promote", slot }, "sm", "Make this the version everyone gets?")}${postBtn("/admin", pass, "Delete test", { act: "deltest", slot }, "btn2 sm", "Delete the test copy?")}</span>` : "";
+    const hist: HistMeta[] = [];
+    for await (const e of kv.list<HistMeta>({ prefix: ["hist", slot] })) hist.push(e.value);
+    hist.sort((a, b) => b.h - a.h);
+    const histLine = hist.length
+      ? `<div class="muted" style="margin-top:8px">Older:</div>` + hist.map((h) =>
+        `<div class="row" style="margin-top:4px"><span class="muted">${h.v ? "v" + esc(h.v) : "no version"} · ${kb(h.size)} · ${esc(h.hash)} · replaced ${rel(h.replacedAt)}</span>${postBtn("/admin", pass, "Put back", { act: "restore", slot, h: String(h.h) }, "btn2 sm", "Put this older version back as the live one?")}</div>`).join("")
+      : "";
+    cards.push(`<div class="card"><b>${esc(title)}</b> <span class="muted">${esc(slot)}</span><br>${liveLine}${testLine}${warn.length ? `<br><span class="warn">⚠ ${warn.map(esc).join(" · ")}</span>` : ""}${histLine}</div>`);
+  }
+  const log: string[] = [];
+  for await (const e of kv.list<{ action: string; slot: string; info: string; at: number }>({ prefix: ["audit"] }, { reverse: true, limit: 12 })) {
+    log.push(`<div class="muted">${rel(e.value.at)} · ${esc(e.value.action)} · ${esc(e.value.slot)} · ${esc(e.value.info)}</div>`);
+  }
+  return shell("Versions", `<h2>Versions</h2>${navBar(pass)}${flash ? `<p class="${bad ? "bad" : "ok"}">${esc(flash)}</p>` : ""}
+<p class="muted">What players get right now, what is waiting as a test copy, and the last ${HISTORY_KEEP} older ones. The fingerprint is the same 8 characters the release check prints for the file, so you can see the paste was exact.</p>
+${cards.join("") || `<p class="muted">Nothing uploaded yet.</p>`}
+<h3>Latest changes</h3>${log.join("") || `<p class="muted">none yet</p>`}`);
+}
+
+function linkSheet(g: Game, origin: string) {
+  const dest = `${origin}/claim?game=${g.id}`;
+  return `<div class="card"><b>Linkvertise setup for ${esc(g.name)}</b>
+<p class="muted">1) In Linkvertise make a new link. 2) Fill it in like this. 3) Paste the short link it gives you into “Key link” above and save.</p>
+<div class="muted">Destination (target) URL</div><pre>${esc(dest)}</pre>
+<div class="muted">Title</div><pre>${esc(g.name)} key</pre>
+<div class="muted">Description</div><pre>${esc(`Get your free 24-hour key for ${g.name} by coobscripts. One key works for every game we support.`)}</pre>
+<p class="muted">Using Work.ink instead? Destination: <code>${esc(dest)}&amp;src=wk&amp;hash={TOKEN}</code></p></div>`;
+}
+
+async function gamesPage(url: URL, pass: string, editId = "", flash = "", bad = false) {
+  const games = await allGames();
+  const rows: string[] = [];
+  for (const g of games) {
+    const meta = await readMeta("script_" + g.id);
+    const hasScript = meta ? true : ((await kv.get<number>(["script_" + g.id, "count"])).value || 0) > 0;
+    const ticks = [
+      g.free ? `<span class="muted">keyless</span>` : g.link ? `<span class="ok">✓ key link</span>` : `<span class="warn">✗ key link</span>`,
+      (g.rules || "").trim() ? `<span class="ok">✓ detection</span>` : (g.free || g.id === "medieval" ? "" : `<span class="warn">✗ detection</span>`),
+      hasScript ? `<span class="ok">✓ script${meta?.v ? " v" + esc(meta.v) : ""}</span>` : `<span class="warn">✗ script</span>`,
+    ].filter(Boolean).join(" · ");
+    rows.push(`<div class="card"><div class="row" style="justify-content:space-between"><span><b>${esc(g.name)}</b> <span class="muted">${esc(g.id)}</span></span>${postBtn("/games", pass, "Edit", { edit: g.id }, "btn2 sm")}</div><div class="muted" style="margin-top:4px">${ticks}</div></div>`);
+  }
+  const cur = editId ? await getGame(editId) : undefined;
+  const isNew = !cur;
+  const form = `<h3>${isNew ? "Add a game" : "Edit " + esc(cur!.name)}</h3>
+<form method="POST" action="/games">${hidden("pass", pass)}${hidden("act", "savegame")}
+<label>Short id (letters and numbers; the script goes in slot script_&lt;id&gt;)<input name="id" value="${esc(cur?.id || "")}" ${cur ? "readonly" : ""} required pattern="[a-z0-9]{2,16}" placeholder="e.g. bugs"></label>
+<label>Name players see<input name="name" value="${esc(cur?.name || "")}" required maxlength="60"></label>
+<label>Key link (the Linkvertise short link; empty = “coming soon” page)<input name="link" value="${esc(cur?.link || "")}" maxlength="200" placeholder="https://…"></label>
+<label>How the loader recognises the game (one way per line; “+” = all of these)<textarea name="rules" rows="5" placeholder="gameid:1234567&#10;RS>Remotes>SomeRemote + RS>Remotes>Other">${esc(cur?.rules || "")}</textarea></label>
+<label><input class="inl" type="checkbox" name="free" value="1" ${cur?.free ? "checked" : ""}>Keyless (anyone can run it, no key)</label>
+<div class="row"><button>Save game</button></div></form>
+${cur ? `<div style="margin-top:10px">${postBtn("/games", pass, "Remove my changes / delete", { act: "delgame", id: cur.id }, "danger sm", "Delete this game's saved settings? (built-in games go back to their starting values)")}</div>` : ""}
+${cur && !cur.free && cur.id !== "medieval" ? linkSheet(cur, url.origin) : ""}
+<p class="muted">Rules help: <code>gameid:123</code> or <code>placeid:123</code> match the Roblox game; <code>RS&gt;Remotes&gt;Name</code> means “ReplicatedStorage → Remotes → Name exists” (WS = workspace, PG = your PlayerGui). A step written <code>**Name</code> searches everywhere below; <code>~text</code> matches any child whose name contains text.</p>`;
+  return shell("Games", `<h2>Games</h2>${navBar(pass)}${flash ? `<p class="${bad ? "bad" : "ok"}">${esc(flash)}</p>` : ""}${rows.join("")}${form}`);
+}
+
+async function gamesPost(req: Request, url: URL) {
+  const form = await req.formData();
+  const pass = String(form.get("pass") || "");
+  if (!(await adminOk(pass))) return loginPage("Games", "/games", "Wrong password.");
+  const act = String(form.get("act") || "");
+  if (act === "delgame") {
+    const id = String(form.get("id") || "");
+    await kv.delete(["game", id]);
+    gamesChanged();
+    await audit("game removed", "script_" + id, "");
+    return gamesPage(url, pass, "", `Removed the saved settings for ${id}.`);
+  }
+  if (act === "savegame") {
+    const id = String(form.get("id") || "").trim().toLowerCase();
+    const name = String(form.get("name") || "").trim().slice(0, 60);
+    const link = String(form.get("link") || "").trim();
+    const rules = String(form.get("rules") || "").replace(/\r\n/g, "\n").trim();
+    const free = String(form.get("free") || "") === "1";
+    if (!/^[a-z0-9]{2,16}$/.test(id)) return gamesPage(url, pass, id, "The id must be 2–16 letters or numbers.", true);
+    if (!name) return gamesPage(url, pass, id, "Give the game a name.", true);
+    if (link && !/^https:\/\/[^\s"'<>]{4,190}$/.test(link)) return gamesPage(url, pass, id, "The key link must start with https:// and have no spaces.", true);
+    const bad = checkRules(rules);
+    if (bad) return gamesPage(url, pass, id, bad, true);
+    const old = (await kv.get<Game>(["game", id])).value;
+    await kv.set(["game", id], { id, name, link, rules, free, at: old?.at || Date.now() });
+    gamesChanged();
+    await audit("game saved", "script_" + id, name);
+    return gamesPage(url, pass, id, `Saved ${name}.`);
+  }
+  const edit = String(form.get("edit") || "");
+  return gamesPage(url, pass, edit);
+}
+
+// the list the loader downloads (no key links in it)
+async function gamesJson() {
+  let list: Game[];
+  try { list = await allGames(); } catch { list = SEED_GAMES; }
+  const games = list.filter((g) => (g.rules || "").trim()).map((g) => ({ id: g.id, name: g.name, rules: ruleLines(g.rules || "") }));
+  return new Response(JSON.stringify({ v: 1, games }), {
+    headers: { "content-type": "application/json", "cache-control": "public, max-age=30" },
+  });
+}
+
+async function liveVersion(url: URL) {
+  const game = (url.searchParams.get("game") || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (!game) return text("");
+  const m = await readMeta(slotForGame(game));
+  return text(m ? m.v : "");
+}
+
+async function route(req: Request): Promise<Response> {
   const url = new URL(req.url);
   switch (url.pathname) {
     case "/claim": return claim(url);
     case "/getkey": return getKeyPage(url);
     case "/script": return script(url);
-    case "/loader": return loader();
+    case "/loader": return loader(url);
     case "/free": return free(url);
+    case "/games.json": return gamesJson();
+    case "/ver": return liveVersion(url);
     case "/dso/push": return req.method === "POST" ? dsoPush(req) : json({ ok: false });
     case "/dso/pull": return dsoPull();
     case "/mtl/push": return req.method === "POST" ? mtlPush(req) : json({ ok: false });
@@ -617,10 +1144,37 @@ Deno.serve(async (req) => {
     case "/stats": return statsPage(url);
     case "/makekey": return makeKeyPage(url);
     case "/premium": return premiumPage(url);
-    case "/health": return text(`ok v22 · owner keys: ${OWNER_KEYS.length}`);
+    case "/health": {
+      const n = (await allGames()).length;
+      return text(`ok ${VERSION} · owner keys: ${OWNER_KEYS.length} · games: ${n}`);
+    }
+    case "/versions": {
+      const pass = req.method === "POST" ? String((await req.formData()).get("pass") || "") : (url.searchParams.get("pass") || "");
+      if (!pass) return loginPage("Versions", "/versions");
+      if (!(await adminOk(pass))) return loginPage("Versions", "/versions", "Wrong password.");
+      return versionsPage(pass);
+    }
+    case "/games": {
+      if (req.method === "POST") return gamesPost(req, url);
+      const pass = url.searchParams.get("pass") || "";
+      if (!pass) return loginPage("Games", "/games");
+      if (!(await adminOk(pass))) return loginPage("Games", "/games", "Wrong password.");
+      return gamesPage(url, pass);
+    }
     case "/admin":
       if (req.method === "POST") return adminPost(req);
-      return adminPage();
+      return uploadPage();
     default: return text("ok");
   }
+}
+
+Deno.serve(async (req) => {
+  try {
+    return await route(req);
+  } catch (e) {
+    console.error(e);
+    return text("ERR:server error, try again in a moment");
+  }
 });
+
+// @coob-end v23
