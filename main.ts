@@ -1,4 +1,6 @@
-// coobscripts key server v24 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v26 — "the base" (Deno Deploy + Deno KV)
+// v26: the key page guide follows the real Linkvertise steps (Get access → Watch Ads → Skip Ad x3 → Open here).
+// v25: the key page (getkey) shows a short step-by-step guide to Linkvertise before the Get key button.
 // v24: Make The Logo answers are saved one logo per entry. v23 and older kept them all in ONE entry,
 //      which the database caps at 64 KB, so after about 60–150 logos it could not save any more (logos stayed unknown).
 // Everything v22 did still works the same: keys, getkey, script, free, loader, shared learning, usage, makekey, premium.
@@ -20,7 +22,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v24";
+const VERSION = "v26";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -647,10 +649,30 @@ async function getKeyPage(url: URL) {
   const link = g ? g.link : undefined;
   if (link === "") return html("Get your key — " + esc(gameName(game)), `<p style="color:#999">The key link for this game is coming very soon. Check the Discord.</p>`);
   if (!link) return html("Get your key", `<p style="color:#999">Unknown game.</p>`);
+  // little copies of the buttons people will see on Linkvertise, so they know exactly what to tap
+  const OR = "#f28c0f";
+  const orange = (t: string) => `<span style="display:inline-block;margin-top:8px;padding:8px 18px;border-radius:10px;background:${OR};color:#fff;font-weight:600;font-size:13px">${t}</span>`;
+  const option = (l: string, r: string) => `<span style="display:flex;justify-content:space-between;margin-top:8px;padding:9px 12px;border-radius:10px;background:#fff;color:#222;border:2px solid ${OR};font-size:13px;max-width:240px"><span>${l}</span><b>${r}</b></span>`;
+  const skip = `<span style="display:inline-block;margin-top:8px;padding:6px 12px;border-radius:14px;background:#555;color:#fff;font-size:12px">Skip Ad ▸▏</span>`;
+  const step = (n: number, t: string, pic = "") =>
+    `<li style="display:flex;gap:12px;margin:0 0 16px"><span style="flex:none;width:26px;height:26px;border-radius:50%;background:${GOLD};color:#10101a;font-weight:700;display:flex;align-items:center;justify-content:center;font-size:14px">${n}</span><span style="line-height:1.45">${t}${pic ? "<br>" + pic : ""}</span></li>`;
+  const btn = `<a href="${esc(link)}" style="display:inline-block;padding:14px 30px;border-radius:12px;background:${GOLD};color:#10101a;font-weight:700;font-size:17px;text-decoration:none">Get key</a>`;
   return html("Get your key — " + esc(gameName(game)),
-    `<p style="max-width:460px;margin:0 auto 18px;line-height:1.5;color:#bbb">Tap the button, finish the steps, and your key appears at the end.</p>
-<p><a href="${esc(link)}" style="display:inline-block;padding:14px 26px;border-radius:12px;background:${GOLD};color:#10101a;font-weight:700;font-size:16px;text-decoration:none">Get key</a></p>
-<p style="color:#999">Then paste it into the script menu and tap Run.</p>`);
+    `<div style="max-width:460px;margin:0 auto;text-align:left;background:#171724;border:1px solid #2a2a3a;border-radius:14px;padding:18px 18px 6px">
+<div style="font-weight:700;margin-bottom:4px;color:#fff">How to get your key (about 1 minute)</div>
+<div style="color:#999;font-size:13px;margin-bottom:16px">It's free. You never need to pay, sign up or download anything.</div>
+<ol style="list-style:none;padding:0;margin:0;color:#ccc;font-size:15px">
+${step(1, "Tap <b>Get key</b> at the bottom of this page. Linkvertise opens.")}
+${step(2, "Tap the orange <b>Get access</b> button.", orange("Get access"))}
+${step(3, "Under <b>Choose how to continue</b>, scroll down past “OR” and tap <b>Watch Ads</b>. Don't pick “2 Days Trial” or the other plans, those are paid.", option("Watch Ads", "3 Ads"))}
+${step(4, "Tap <b>Continue</b>.", orange("Continue"))}
+${step(5, "An ad plays (it says <b>1/3</b> in its corner). Wait about 15 seconds until <b>Skip Ad</b> shows up in the corner of the ad, then tap it. This happens <b>3 times</b> (1/3, 2/3, 3/3). Don't tap “Learn more”. If the ad looks blank, just wait, Skip Ad still appears.", skip)}
+${step(6, "When it says <b>content is ready for you!</b>, tap <b>Open here</b>.", orange("Open here ↗"))}
+${step(7, "Your key appears (it starts with <b>COOB-</b>). Tap <b>Copy key</b>, paste it into the script menu and tap <b>Run</b>. One key works for every game for 24 hours.")}
+</ol>
+<p style="color:#999;font-size:13px;margin:0 0 14px">Stuck or sent back to the start? Open this page in Chrome or Safari instead of inside Discord, then try again.</p>
+</div>
+<p style="margin-top:22px">${btn}</p>`);
 }
 
 // ── private page: make a 48-hour key by hand (for people the key link failed) ──
@@ -1197,4 +1219,4 @@ Deno.serve(async (req) => {
   }
 });
 
-// @coob-end v24
+// @coob-end v26
