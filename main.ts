@@ -1,4 +1,6 @@
-// coobscripts key server v23 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v24 — "the base" (Deno Deploy + Deno KV)
+// v24: Make The Logo answers are saved one logo per entry. v23 and older kept them all in ONE entry,
+//      which the database caps at 64 KB, so after about 60–150 logos it could not save any more (logos stayed unknown).
 // Everything v22 did still works the same: keys, getkey, script, free, loader, shared learning, usage, makekey, premium.
 // New in v23:
 //   * the games list lives in the database: add a game on the Games page, no editing of this file
@@ -18,7 +20,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v23";
+const VERSION = "v24";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -420,33 +422,49 @@ function samePieces(a: MtlPieces, b: MtlPieces) {
   return true;
 }
 
+// every logo is its own entry (["mtl3", name]), so there is no size limit on how many can be learned
+const MTL3 = "mtl3";
+let mtlMigrated = false;
+async function mtlMigrate() {
+  if (mtlMigrated) return;
+  mtlMigrated = true;
+  const old = (await kv.get<Record<string, MtlEntry>>(MTL_KEY)).value;
+  if (!old) return;
+  for (const [name, e] of Object.entries(old)) {
+    if (!(await kv.get([MTL3, name])).value) await kv.set([MTL3, name], e);
+  }
+  await kv.delete(MTL_KEY);
+  mtlCache = null;
+}
+
 async function mtlPush(req: Request) {
   let body: { logos?: Record<string, unknown> };
   try { body = await req.json(); } catch { return json({ ok: false, err: "bad json" }); }
+  await mtlMigrate();
   const logos = body.logos && typeof body.logos === "object" ? body.logos : {};
-  const all = (await kv.get<Record<string, MtlEntry>>(MTL_KEY)).value || {};
   let saved = 0;
   for (const [name, raw] of Object.entries(logos).slice(0, 40)) {
     if (!LOGO_RE.test(name)) continue;
     const p = cleanPieces(raw);
     if (!p) continue;
-    const cur = all[name];
+    const cur = (await kv.get<MtlEntry>([MTL3, name])).value;
+    let next: MtlEntry;
     if (!cur) {
-      if (Object.keys(all).length >= 500) continue;
-      all[name] = { p, n: 1 };
+      next = { p, n: 1 };
     } else if (samePieces(cur.p, p)) {
-      cur.n = Math.min(cur.n + 1, 1000);
-      // upgrade an old copy that had no piece sizes
+      next = cur;
+      next.n = Math.min(next.n + 1, 1000);
       const hasW = (x: MtlPieces) => Object.values(x).some((v) => v.W !== undefined);
-      if (hasW(p) && !hasW(cur.p)) cur.p = p;
+      if (hasW(p) && !hasW(next.p)) next.p = p;
     } else {
-      if (cur.a && samePieces(cur.a.p, p)) cur.a.n = Math.min(cur.a.n + 1, 1000);
-      else cur.a = { p, n: 1 };
-      if (cur.a.n > cur.n) { const old = { p: cur.p, n: cur.n }; cur.p = cur.a.p; cur.n = cur.a.n; cur.a = old; }
+      next = cur;
+      if (next.a && samePieces(next.a.p, p)) next.a.n = Math.min(next.a.n + 1, 1000);
+      else next.a = { p, n: 1 };
+      if (next.a.n > next.n) { const old = { p: next.p, n: next.n }; next.p = next.a.p; next.n = next.a.n; next.a = old; }
     }
-    saved++;
+    try { await kv.set([MTL3, name], next); saved++; } catch { /* one odd logo can't stop the rest */ }
   }
-  if (saved > 0) { await kv.set(MTL_KEY, all); mtlCache = null; }
+  if (saved > 0) mtlCache = null;
   return json({ ok: true, saved });
 }
 
@@ -454,9 +472,11 @@ async function mtlPull() {
   if (mtlCache && Date.now() - mtlCache.at < 60000) {
     return new Response(mtlCache.body, { headers: { "content-type": "application/json" } });
   }
-  const all = (await kv.get<Record<string, MtlEntry>>(MTL_KEY)).value || {};
+  await mtlMigrate();
   const out: Record<string, MtlPieces> = {};
-  for (const [name, e] of Object.entries(all)) out[name] = e.p;
+  for await (const e of kv.list<MtlEntry>({ prefix: [MTL3] })) {
+    if (e.value && e.value.p) out[String(e.key[1])] = e.value.p;
+  }
   const body = JSON.stringify(out);
   mtlCache = { at: Date.now(), body };
   return new Response(body, { headers: { "content-type": "application/json" } });
@@ -1177,4 +1197,4 @@ Deno.serve(async (req) => {
   }
 });
 
-// @coob-end v23
+// @coob-end v24
