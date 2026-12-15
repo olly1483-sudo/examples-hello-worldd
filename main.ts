@@ -659,7 +659,10 @@ async function newsJson(url: URL) {
 
 async function statsPage(url: URL) {
   if (!ADMIN_TOKEN || !safeEq(url.searchParams.get("pass") || "", ADMIN_TOKEN)) {
-    return html("Usage", `<p style="color:#999">Add <code>?pass=YOURPASSWORD</code> to the address.</p>`);
+    const wrong = url.searchParams.has("pass") ? `<p style="color:#ff8a8a">Wrong password.</p>` : "";
+    return html("Usage", `${wrong}<form method="GET" action="/stats" style="max-width:320px;margin:0 auto;text-align:left">
+<label style="color:#bbb">Password<input type="password" name="pass" required autofocus style="width:100%;box-sizing:border-box;padding:10px;margin:6px 0 12px;border-radius:8px;border:1px solid #3a3a4a;background:#15151f;color:#eee;font:inherit"></label>
+<button style="padding:10px 16px;border:0;border-radius:10px;background:${GOLD};font-weight:700">Open</button></form>`);
   }
   await allGames();
   const days: string[] = [];
@@ -716,7 +719,7 @@ async function statsPage(url: URL) {
   const pass = url.searchParams.get("pass") || "";
   const earned: Record<string, number> = { lv: parseFloat(url.searchParams.get("lv") || ""), wk: parseFloat(url.searchParams.get("wk") || "") };
   const money = (n: number) => "$" + n.toFixed(n < 1 ? 3 : 2);
-  const provRows = (["lv", "wk"] as const).map((p) => {
+  const provRows = (["lv", "wk"] as const).filter((p) => p === "lv" || prov.wk.opens > 0).map((p) => {
     const o = prov[p], e = earned[p];
     const fin = o.opens ? Math.round((o.keys / o.opens) * 100) + "%" : "—";
     const perKey = isFinite(e) && o.keys ? money(e / o.keys) : "—";
@@ -725,10 +728,10 @@ async function statsPage(url: URL) {
   }).join("");
   const alertsHtml = (await brokenAlerts()).map((a) => `<p style="background:#2a2010;border:1px solid #6b4a1a;border-radius:10px;padding:10px;color:#ffcf5a;font-size:13px;margin:6px 0">⚠ ${esc(a.text)}</p>`).join("");
   const provHtml = `<h3 style="color:${GOLD};margin:18px 0 6px">Key links · last 7 days</h3>
-<p style="color:#999;font-size:12px;margin:0 0 8px">“Key page opens” = people who opened your key page and were sent to that site. “Keys” = people who finished and got a key. Type what each site says you earned in the last 7 days to see money per key.</p>
+<p style="color:#999;font-size:12px;margin:0 0 8px">“Key page opens” = people who opened your key page and were sent to Linkvertise. “Keys” = people who finished and got a key. Type what Linkvertise says you earned in the last 7 days to see money per key.</p>
 <form method="GET" action="/stats" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px"><input type="hidden" name="pass" value="${esc(pass)}">
 <label style="font-size:13px;color:#bbb">Linkvertise $ <input name="lv" value="${isFinite(earned.lv) ? earned.lv : ""}" inputmode="decimal" style="width:80px;padding:6px;border-radius:6px;border:1px solid #3a3a4a;background:#15151f;color:#eee"></label>
-<label style="font-size:13px;color:#bbb">Work.ink $ <input name="wk" value="${isFinite(earned.wk) ? earned.wk : ""}" inputmode="decimal" style="width:80px;padding:6px;border-radius:6px;border:1px solid #3a3a4a;background:#15151f;color:#eee"></label>
+${prov.wk.opens > 0 ? `<label style="font-size:13px;color:#bbb">Work.ink $ <input name="wk" value="${isFinite(earned.wk) ? earned.wk : ""}" inputmode="decimal" style="width:80px;padding:6px;border-radius:6px;border:1px solid #3a3a4a;background:#15151f;color:#eee"></label>` : ""}
 <button style="padding:7px 12px;border:0;border-radius:8px;background:${GOLD};font-weight:700">Work it out</button></form>
 <div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Site</th><th>Key page opens</th><th>Keys</th><th>Finished</th><th>Earned</th><th>$ per key</th><th>$ per 1000 opens</th></tr>${provRows}</table></div>
 <p style="color:#777;font-size:12px">Counting started with server v29, so the first week is partial.</p>`;
@@ -1067,7 +1070,7 @@ ${d.channel === "test" ? `<p class="muted" style="margin:10px 0 6px">Only owner 
 <label><input class="inl" type="radio" name="channel" value="test">Test copy (owner keys only)</label></div>
 <label>Paste the full code<textarea name="content" rows="12" required></textarea></label>
 <button style="width:100%">Save</button></form>
-<p style="margin-top:22px" class="row"><a href="/versions">Versions</a> · <a href="/games">Games</a> · <a href="/stats">Usage</a></p>`);
+<p style="margin-top:22px" class="row"><a href="/versions">Versions</a> · <a href="/games">Games</a> · <a href="/feedback">Feedback</a> · <a href="/stats">Usage</a></p>`);
 }
 
 async function adminSave(form: FormData) {
@@ -1221,10 +1224,7 @@ async function gamesPage(url: URL, pass: string, editId = "", flash = "", bad = 
 <p class="muted">${hub ? `<span class="ok">✓ On.</span> Every game's key page (and the loader) sends people to this one link. The per-game key links below are ignored.` : `Off: each game uses its own key link. Paste one Linkvertise link here to use it for every game.`}</p>
 <form method="POST" action="/games">${hidden("pass", pass)}${hidden("act", "savehub")}
 <label>Key link for every game<input name="hub" value="${esc(hub)}" maxlength="200" placeholder="https://link-center.net/…"></label>
-<label>Work.ink link for the money test (optional: when set, half the people get this one)<input name="hubwk" value="${esc(hubWk)}" maxlength="200" placeholder="https://work.ink/…"></label>
 <div class="row"><button>Save</button></div></form>
-<div class="muted" style="margin-top:10px">Work.ink destination for the test link</div><pre>${esc(hubDest)}&amp;src=wk&amp;hash={TOKEN}</pre>
-<p class="muted">Compare the two on the Usage page (money per key). When the test is over, empty the Work.ink box, or put the winner in the first box.</p>
 <div class="muted" style="margin-top:10px">Linkvertise setup for this link</div>
 <div class="muted">Destination (target) URL</div><pre>${esc(hubDest)}</pre>
 <div class="muted">Title</div><pre>coobscripts key – every game</pre>
@@ -1266,7 +1266,7 @@ async function gamesPost(req: Request, url: URL) {
   const act = String(form.get("act") || "");
   if (act === "savehub") {
     const link = String(form.get("hub") || "").trim();
-    const wk = String(form.get("hubwk") || "").trim();
+    const wk = String(form.get("hubwk") ?? (await hubLinkWk())).trim();
     for (const l of [link, wk]) {
       if (l && !/^https:\/\/[^\s"'<>]{4,190}$/.test(l)) return gamesPage(url, pass, "", "Links must start with https:// and have no spaces.", true);
     }
