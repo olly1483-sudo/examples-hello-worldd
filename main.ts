@@ -1,4 +1,5 @@
-// coobscripts key server v28 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v29 — "the base" (Deno Deploy + Deno KV)
+// v29: Work.ink vs Linkvertise test, money per key, broken-game alerts, game status + news for every menu.
 // v28: one key link for every game (Games page). /getkey works with no game.
 // v27: player feedback. Scripts (menu v5) send it here; read it on the Feedback page.
 // v26: the key page guide follows the real Linkvertise steps (Get access → Watch Ads → Skip Ad x3 → Open here).
@@ -24,7 +25,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v28";
+const VERSION = "v29";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -222,6 +223,7 @@ async function claim(url: URL) {
   const day = dayStamp();
   const c = (await kv.get<number>(["claims", day, game || "medieval"])).value || 0;
   await kv.set(["claims", day, game || "medieval"], c + 1, { expireIn: 40 * 86400 * 1000 });
+  try { await bump(["claimsrc", day, isWorkInk ? "wk" : "lv"]); } catch { /* best-effort */ }
   return keyPage(key);
 }
 
@@ -493,7 +495,7 @@ async function mtlPull() {
 //   one line = one way to recognise it (any line matching is enough); "+" joins things that must ALL be there.
 //   gameid:123 · placeid:123 · RS>Folder>Thing (ReplicatedStorage) · WS>… (workspace) · PG>… (your PlayerGui)
 //   a step can be **Name (search everywhere below) or ~text (any child whose name contains text)
-type Game = { id: string; name: string; link?: string; rules?: string; free?: boolean; at?: number };
+type Game = { id: string; name: string; link?: string; rules?: string; free?: boolean; at?: number; status?: string };
 const SEED_GAMES: Game[] = [
   { id: "wordrush", name: "Word Rush", link: "https://direct-link.net/10547788/gyBw3vHFJ871",
     rules: "RS>GTC_Remotes" },
@@ -532,6 +534,18 @@ async function hubLink(): Promise<string> {
   const link = (await kv.get<string>(["hublink"])).value || "";
   hubCache = { at: Date.now(), link };
   return link;
+}
+// v29: an optional Work.ink link. When both are set, half the people get each one (the test).
+let wkCache: { at: number; link: string } | null = null;
+async function hubLinkWk(): Promise<string> {
+  if (wkCache && Date.now() - wkCache.at < 30000) return wkCache.link;
+  const link = (await kv.get<string>(["hublink_wk"])).value || "";
+  wkCache = { at: Date.now(), link };
+  return link;
+}
+async function bump(key: Deno.KvKey) {
+  const c = (await kv.get<number>(key)).value || 0;
+  await kv.set(key, c + 1, { expireIn: 40 * 86400 * 1000 });
 }
 
 async function allGames(): Promise<Game[]> {
@@ -586,6 +600,63 @@ function checkRules(text: string): string | null {
   return null;
 }
 
+// ── v29: broken-game alerts (a game's runs suddenly drop = probably broken by a game update) ──
+type Alert = { slot: string; name: string; text: string };
+let alertCache: { at: number; list: Alert[] } | null = null;
+async function brokenAlerts(): Promise<Alert[]> {
+  if (alertCache && Date.now() - alertCache.at < 120000) return alertCache.list;
+  await allGames();
+  const days: string[] = [];
+  for (let i = 0; i < 8; i++) days.push(dayStamp(new Date(Date.now() - i * 86400000)));
+  const runs: Record<string, number[]> = {};
+  for (let i = 0; i < days.length; i++) {
+    for await (const e of kv.list<number>({ prefix: ["runs", days[i]] })) {
+      const slot = String(e.key[2]);
+      if (!runs[slot]) runs[slot] = new Array(days.length).fill(0);
+      runs[slot][i] = e.value || 0;
+    }
+  }
+  const now = new Date();
+  const dayFrac = (now.getUTCHours() * 60 + now.getUTCMinutes()) / 1440;
+  const list: Alert[] = [];
+  for (const [slot, r] of Object.entries(runs)) {
+    if (slot === "universal" || slot === "ui") continue;
+    const before = r.slice(2, 8);                         // the 6 full days before yesterday
+    const avg = before.reduce((a, b) => a + b, 0) / before.length;
+    if (avg < 8) continue;                                 // too small to judge
+    const name = gameName(slot);
+    if (r[1] <= avg * 0.25) {
+      list.push({ slot, name, text: `${name}: ${r[1]} runs yesterday, usually about ${Math.round(avg)}. Probably broken by a game update.` });
+    } else if (dayFrac >= 0.5 && r[0] <= avg * dayFrac * 0.2) {
+      list.push({ slot, name, text: `${name}: only ${r[0]} runs so far today, usually about ${Math.round(avg * dayFrac)} by now. Check it still works.` });
+    }
+  }
+  alertCache = { at: Date.now(), list };
+  return list;
+}
+function alertBox(list: Alert[]) {
+  if (!list.length) return "";
+  return `<div class="card" style="border-color:#6b4a1a"><b class="warn">⚠ Check these games</b>${list.map((a) => `<div class="muted" style="margin-top:6px">${esc(a.text)}</div>`).join("")}
+<div class="muted" style="margin-top:8px">Fixed it or it was a quiet day? Set its status on the Games page so players see “being fixed” in the menu meanwhile.</div></div>`;
+}
+
+// ── v29: status + news for every menu (menu v6 reads this) ──
+async function newsJson(url: URL) {
+  const games = await allGames();
+  const raw = (url.searchParams.get("id") || "").toLowerCase().replace(/^coob_/, "").replace(/[^a-z0-9]/g, "");
+  const title = (url.searchParams.get("title") || "").toLowerCase().trim();
+  const g = games.find((x) => x.id === raw) || games.find((x) => x.name.toLowerCase() === title) ||
+    games.find((x) => title && (x.name.toLowerCase().includes(title) || title.includes(x.name.toLowerCase())));
+  const news = (await kv.get<{ id: number; msg: string }>(["news"])).value;
+  const weekAgo = Date.now() - 7 * 86400000;
+  const newGames = games.filter((x) => !x.free && x.at && x.at > weekAgo && (x.rules || "").trim())
+    .map((x) => ({ id: x.id, name: x.name, at: x.at }));
+  return new Response(JSON.stringify({
+    v: 1, game: g ? g.id : null, status: (g && g.status) || "working",
+    news: news && news.msg ? news : null, newGames,
+  }), { headers: { "content-type": "application/json", "cache-control": "public, max-age=30" } });
+}
+
 async function statsPage(url: URL) {
   if (!ADMIN_TOKEN || !safeEq(url.searchParams.get("pass") || "", ADMIN_TOKEN)) {
     return html("Usage", `<p style="color:#999">Add <code>?pass=YOURPASSWORD</code> to the address.</p>`);
@@ -634,6 +705,33 @@ async function statsPage(url: URL) {
     `<tr><td>${gameName(r.slot)}</td><td>${r.id}</td><td>${r.mins < 1 ? "just now" : r.mins < 60 ? r.mins + "m ago" : Math.round(r.mins / 60) + "h ago"}</td></tr>`
   ).join("") || `<tr><td colspan="3" style="color:#777">nobody yet</td></tr>`;
 
+  // v29: key links, by provider (last 7 days) and money per key
+  const prov: Record<string, { opens: number; keys: number }> = { lv: { opens: 0, keys: 0 }, wk: { opens: 0, keys: 0 } };
+  for (const day of days) {
+    for (const p of ["lv", "wk"]) {
+      prov[p].opens += (await kv.get<number>(["kpv", day, p])).value || 0;
+      prov[p].keys += (await kv.get<number>(["claimsrc", day, p])).value || 0;
+    }
+  }
+  const pass = url.searchParams.get("pass") || "";
+  const earned: Record<string, number> = { lv: parseFloat(url.searchParams.get("lv") || ""), wk: parseFloat(url.searchParams.get("wk") || "") };
+  const money = (n: number) => "$" + n.toFixed(n < 1 ? 3 : 2);
+  const provRows = (["lv", "wk"] as const).map((p) => {
+    const o = prov[p], e = earned[p];
+    const fin = o.opens ? Math.round((o.keys / o.opens) * 100) + "%" : "—";
+    const perKey = isFinite(e) && o.keys ? money(e / o.keys) : "—";
+    const per1k = isFinite(e) && o.opens ? money((e / o.opens) * 1000) : "—";
+    return `<tr><td>${p === "lv" ? "Linkvertise" : "Work.ink"}</td><td>${o.opens}</td><td>${o.keys}</td><td>${fin}</td><td>${isFinite(e) ? money(e) : "—"}</td><td>${perKey}</td><td>${per1k}</td></tr>`;
+  }).join("");
+  const alertsHtml = (await brokenAlerts()).map((a) => `<p style="background:#2a2010;border:1px solid #6b4a1a;border-radius:10px;padding:10px;color:#ffcf5a;font-size:13px;margin:6px 0">⚠ ${esc(a.text)}</p>`).join("");
+  const provHtml = `<h3 style="color:${GOLD};margin:18px 0 6px">Key links · last 7 days</h3>
+<p style="color:#999;font-size:12px;margin:0 0 8px">“Key page opens” = people who opened your key page and were sent to that site. “Keys” = people who finished and got a key. Type what each site says you earned in the last 7 days to see money per key.</p>
+<form method="GET" action="/stats" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px"><input type="hidden" name="pass" value="${esc(pass)}">
+<label style="font-size:13px;color:#bbb">Linkvertise $ <input name="lv" value="${isFinite(earned.lv) ? earned.lv : ""}" inputmode="decimal" style="width:80px;padding:6px;border-radius:6px;border:1px solid #3a3a4a;background:#15151f;color:#eee"></label>
+<label style="font-size:13px;color:#bbb">Work.ink $ <input name="wk" value="${isFinite(earned.wk) ? earned.wk : ""}" inputmode="decimal" style="width:80px;padding:6px;border-radius:6px;border:1px solid #3a3a4a;background:#15151f;color:#eee"></label>
+<button style="padding:7px 12px;border:0;border-radius:8px;background:${GOLD};font-weight:700">Work it out</button></form>
+<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Site</th><th>Key page opens</th><th>Keys</th><th>Finished</th><th>Earned</th><th>$ per key</th><th>$ per 1000 opens</th></tr>${provRows}</table></div>
+<p style="color:#777;font-size:12px">Counting started with server v29, so the first week is partial.</p>`;
   const tableCss = `border-collapse:collapse;font-size:13px;width:100%`;
   const cell = `border:1px solid #2a2a3a;padding:7px 9px;text-align:left`;
   return new Response(
@@ -643,7 +741,9 @@ async function statsPage(url: URL) {
 <style>td,th{${cell}}th{color:${GOLD}}</style>
 <h2 style="color:${GOLD};margin-bottom:4px">Script usage</h2>
 <p style="color:#999;font-size:12px;margin-top:0">refreshes every minute · your own runs are excluded</p>
+${alertsHtml}
 <p style="font-size:16px">Active last hour: <b style="color:${GOLD}">${activeHour}</b> &nbsp;·&nbsp; last 24h: <b style="color:${GOLD}">${activeDay}</b></p>
+${provHtml}
 <h3 style="color:${GOLD};font-size:15px">Unique users per day</h3>
 <div style="overflow-x:auto"><table style="${tableCss}"><tr><th>Day</th>${head || "<th>—</th>"}</tr>${body7}</table></div>
 <h3 style="color:${GOLD};font-size:15px">Who ran what, most recent first</h3>
@@ -657,8 +757,12 @@ async function statsPage(url: URL) {
 async function getKeyPage(url: URL) {
   const game = (url.searchParams.get("game") || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   const hub = await hubLink();
+  const wk = hub ? await hubLinkWk() : "";
   const g = game ? await getGame(game) : undefined;
-  const link = hub || (g ? g.link : undefined);
+  let link = hub || (g ? g.link : undefined);
+  let prov = /work\.ink/i.test(link || "") ? "wk" : "lv";
+  if (hub && wk && Math.random() < 0.5) { link = wk; prov = "wk"; }
+  if (link) { try { await bump(["kpv", dayStamp(), prov]); } catch { /* counting is best-effort */ } }
   const titleName = g ? gameName(game) : "coobscripts";
   if (link === "") return html("Get your key — " + esc(titleName), `<p style="color:#999">The key link for this game is coming very soon. Check the Discord.</p>`);
   if (!link) return html("Get your key", `<p style="color:#999">Unknown game.</p>`);
@@ -1104,12 +1208,23 @@ function linkSheet(g: Game, origin: string) {
 async function gamesPage(url: URL, pass: string, editId = "", flash = "", bad = false) {
   const games = await allGames();
   const hub = await hubLink();
+  const hubWk = await hubLinkWk();
   const hubDest = `${url.origin}/claim?game=all`;
+  const news = (await kv.get<{ id: number; msg: string }>(["news"])).value;
+  const newsBox = `<div class="card"><b>Message in every menu</b>
+<p class="muted">Shows once in every player's menu (a small note at the bottom of the screen). New games added in the last 7 days are announced automatically. Empty and save to remove.</p>
+<form method="POST" action="/games">${hidden("pass", pass)}${hidden("act", "savenews")}
+<textarea name="msg" rows="2" maxlength="160" placeholder="e.g. Perfect Driveway got faster! Join the Discord for new games.">${esc(news?.msg || "")}</textarea>
+<div class="row"><button>Save message</button></div></form></div>`;
+  const alertsHtml = alertBox(await brokenAlerts());
   const hubBox = `<div class="card"><b>One key link for every game</b>
 <p class="muted">${hub ? `<span class="ok">✓ On.</span> Every game's key page (and the loader) sends people to this one link. The per-game key links below are ignored.` : `Off: each game uses its own key link. Paste one Linkvertise link here to use it for every game.`}</p>
 <form method="POST" action="/games">${hidden("pass", pass)}${hidden("act", "savehub")}
 <label>Key link for every game<input name="hub" value="${esc(hub)}" maxlength="200" placeholder="https://link-center.net/…"></label>
+<label>Work.ink link for the money test (optional: when set, half the people get this one)<input name="hubwk" value="${esc(hubWk)}" maxlength="200" placeholder="https://work.ink/…"></label>
 <div class="row"><button>Save</button></div></form>
+<div class="muted" style="margin-top:10px">Work.ink destination for the test link</div><pre>${esc(hubDest)}&amp;src=wk&amp;hash={TOKEN}</pre>
+<p class="muted">Compare the two on the Usage page (money per key). When the test is over, empty the Work.ink box, or put the winner in the first box.</p>
 <div class="muted" style="margin-top:10px">Linkvertise setup for this link</div>
 <div class="muted">Destination (target) URL</div><pre>${esc(hubDest)}</pre>
 <div class="muted">Title</div><pre>coobscripts key – every game</pre>
@@ -1123,6 +1238,7 @@ async function gamesPage(url: URL, pass: string, editId = "", flash = "", bad = 
       g.free ? `<span class="muted">keyless</span>` : hub ? `<span class="ok">✓ key link (shared)</span>` : g.link ? `<span class="ok">✓ key link</span>` : `<span class="warn">✗ key link</span>`,
       (g.rules || "").trim() ? `<span class="ok">✓ detection</span>` : (g.free || g.id === "medieval" ? "" : `<span class="warn">✗ detection</span>`),
       hasScript ? `<span class="ok">✓ script${meta?.v ? " v" + esc(meta.v) : ""}</span>` : `<span class="warn">✗ script</span>`,
+      g.status === "fixing" ? `<span class="warn">being fixed</span>` : g.status === "broken" ? `<span class="bad">broken</span>` : "",
     ].filter(Boolean).join(" · ");
     rows.push(`<div class="card"><div class="row" style="justify-content:space-between"><span><b>${esc(g.name)}</b> <span class="muted">${esc(g.id)}</span></span>${postBtn("/games", pass, "Edit", { edit: g.id }, "btn2 sm")}</div><div class="muted" style="margin-top:4px">${ticks}</div></div>`);
   }
@@ -1135,11 +1251,12 @@ async function gamesPage(url: URL, pass: string, editId = "", flash = "", bad = 
 <label>Key link (the Linkvertise short link; empty = “coming soon” page)<input name="link" value="${esc(cur?.link || "")}" maxlength="200" placeholder="https://…"></label>
 <label>How the loader recognises the game (one way per line; “+” = all of these)<textarea name="rules" rows="5" placeholder="gameid:1234567&#10;RS>Remotes>SomeRemote + RS>Remotes>Other">${esc(cur?.rules || "")}</textarea></label>
 <label><input class="inl" type="checkbox" name="free" value="1" ${cur?.free ? "checked" : ""}>Keyless (anyone can run it, no key)</label>
+<label>Status (shown in the menu)<select name="status">${[["working", "Working"], ["fixing", "Being fixed (game updated)"], ["broken", "Broken"]].map(([v, l]) => `<option value="${v}"${(cur?.status || "working") === v ? " selected" : ""}>${l}</option>`).join("")}</select></label>
 <div class="row"><button>Save game</button></div></form>
 ${cur ? `<div style="margin-top:10px">${postBtn("/games", pass, "Remove my changes / delete", { act: "delgame", id: cur.id }, "danger sm", "Delete this game's saved settings? (built-in games go back to their starting values)")}</div>` : ""}
 ${cur && !cur.free && cur.id !== "medieval" && !hub ? linkSheet(cur, url.origin) : ""}
 <p class="muted">Rules help: <code>gameid:123</code> or <code>placeid:123</code> match the Roblox game; <code>RS&gt;Remotes&gt;Name</code> means “ReplicatedStorage → Remotes → Name exists” (WS = workspace, PG = your PlayerGui). A step written <code>**Name</code> searches everywhere below; <code>~text</code> matches any child whose name contains text.</p>`;
-  return shell("Games", `<h2>Games</h2>${navBar(pass)}${flash ? `<p class="${bad ? "bad" : "ok"}">${esc(flash)}</p>` : ""}${hubBox}${rows.join("")}${form}`);
+  return shell("Games", `<h2>Games</h2>${navBar(pass)}${flash ? `<p class="${bad ? "bad" : "ok"}">${esc(flash)}</p>` : ""}${alertsHtml}${hubBox}${newsBox}${rows.join("")}${form}`);
 }
 
 async function gamesPost(req: Request, url: URL) {
@@ -1149,11 +1266,21 @@ async function gamesPost(req: Request, url: URL) {
   const act = String(form.get("act") || "");
   if (act === "savehub") {
     const link = String(form.get("hub") || "").trim();
-    if (link && !/^https:\/\/[^\s"'<>]{4,190}$/.test(link)) return gamesPage(url, pass, "", "The key link must start with https:// and have no spaces.", true);
+    const wk = String(form.get("hubwk") || "").trim();
+    for (const l of [link, wk]) {
+      if (l && !/^https:\/\/[^\s"'<>]{4,190}$/.test(l)) return gamesPage(url, pass, "", "Links must start with https:// and have no spaces.", true);
+    }
     await kv.set(["hublink"], link);
-    hubCache = null;
+    await kv.set(["hublink_wk"], wk);
+    hubCache = null; wkCache = null;
     await audit("key link for every game", "games", link || "off");
     return gamesPage(url, pass, "", link ? "Saved: every game now uses this one key link." : "Turned off: each game uses its own key link again.");
+  }
+  if (act === "savenews") {
+    const msg = String(form.get("msg") || "").replace(/\s+/g, " ").trim().slice(0, 160);
+    await kv.set(["news"], { id: Date.now(), msg });
+    await audit("menu message", "news", msg || "removed");
+    return gamesPage(url, pass, "", msg ? "Saved: every menu will show it once." : "Message removed.");
   }
   if (act === "delgame") {
     const id = String(form.get("id") || "");
@@ -1168,13 +1295,14 @@ async function gamesPost(req: Request, url: URL) {
     const link = String(form.get("link") || "").trim();
     const rules = String(form.get("rules") || "").replace(/\r\n/g, "\n").trim();
     const free = String(form.get("free") || "") === "1";
+    const status = ["working", "fixing", "broken"].includes(String(form.get("status") || "")) ? String(form.get("status")) : "working";
     if (!/^[a-z0-9]{2,16}$/.test(id)) return gamesPage(url, pass, id, "The id must be 2–16 letters or numbers.", true);
     if (!name) return gamesPage(url, pass, id, "Give the game a name.", true);
     if (link && !/^https:\/\/[^\s"'<>]{4,190}$/.test(link)) return gamesPage(url, pass, id, "The key link must start with https:// and have no spaces.", true);
     const bad = checkRules(rules);
     if (bad) return gamesPage(url, pass, id, bad, true);
     const old = (await kv.get<Game>(["game", id])).value;
-    await kv.set(["game", id], { id, name, link, rules, free, at: old?.at || Date.now() });
+    await kv.set(["game", id], { id, name, link, rules, free, status, at: old?.at || Date.now() });
     gamesChanged();
     await audit("game saved", "script_" + id, name);
     return gamesPage(url, pass, id, `Saved ${name}.`);
@@ -1284,6 +1412,7 @@ async function route(req: Request, ip = ""): Promise<Response> {
     case "/loader": return loader(url);
     case "/free": return free(url);
     case "/games.json": return gamesJson();
+    case "/news.json": return newsJson(url);
     case "/ver": return liveVersion(url);
     case "/dso/push": return req.method === "POST" ? dsoPush(req) : json({ ok: false });
     case "/dso/pull": return dsoPull();
@@ -1337,4 +1466,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v28
+// @coob-end v29
