@@ -1,4 +1,5 @@
-// coobscripts key server v27 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v28 — "the base" (Deno Deploy + Deno KV)
+// v28: one key link for every game (Games page). /getkey works with no game.
 // v27: player feedback. Scripts (menu v5) send it here; read it on the Feedback page.
 // v26: the key page guide follows the real Linkvertise steps (Get access → Watch Ads → Skip Ad x3 → Open here).
 // v25: the key page (getkey) shows a short step-by-step guide to Linkvertise before the Get key button.
@@ -23,7 +24,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v27";
+const VERSION = "v28";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -524,6 +525,15 @@ const SEED_GAMES: Game[] = [
 let gamesCache: { at: number; list: Game[] } | null = null;
 function gamesChanged() { gamesCache = null; }
 
+// ONE key link for every game (v28). When it's set, every game's key page uses it.
+let hubCache: { at: number; link: string } | null = null;
+async function hubLink(): Promise<string> {
+  if (hubCache && Date.now() - hubCache.at < 30000) return hubCache.link;
+  const link = (await kv.get<string>(["hublink"])).value || "";
+  hubCache = { at: Date.now(), link };
+  return link;
+}
+
 async function allGames(): Promise<Game[]> {
   if (gamesCache && Date.now() - gamesCache.at < 30000) return gamesCache.list;
   const byId = new Map<string, Game>();
@@ -646,9 +656,11 @@ async function statsPage(url: URL) {
 // ── key page (a normal page with a button, not a redirect — for ScriptBlox) ──
 async function getKeyPage(url: URL) {
   const game = (url.searchParams.get("game") || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  const g = await getGame(game);
-  const link = g ? g.link : undefined;
-  if (link === "") return html("Get your key — " + esc(gameName(game)), `<p style="color:#999">The key link for this game is coming very soon. Check the Discord.</p>`);
+  const hub = await hubLink();
+  const g = game ? await getGame(game) : undefined;
+  const link = hub || (g ? g.link : undefined);
+  const titleName = g ? gameName(game) : "coobscripts";
+  if (link === "") return html("Get your key — " + esc(titleName), `<p style="color:#999">The key link for this game is coming very soon. Check the Discord.</p>`);
   if (!link) return html("Get your key", `<p style="color:#999">Unknown game.</p>`);
   // little copies of the buttons people will see on Linkvertise, so they know exactly what to tap
   const OR = "#f28c0f";
@@ -658,7 +670,7 @@ async function getKeyPage(url: URL) {
   const step = (n: number, t: string, pic = "") =>
     `<li style="display:flex;gap:12px;margin:0 0 16px"><span style="flex:none;width:26px;height:26px;border-radius:50%;background:${GOLD};color:#10101a;font-weight:700;display:flex;align-items:center;justify-content:center;font-size:14px">${n}</span><span style="line-height:1.45">${t}${pic ? "<br>" + pic : ""}</span></li>`;
   const btn = `<a href="${esc(link)}" style="display:inline-block;padding:14px 30px;border-radius:12px;background:${GOLD};color:#10101a;font-weight:700;font-size:17px;text-decoration:none">Get key</a>`;
-  return html("Get your key — " + esc(gameName(game)),
+  return html("Get your key — " + esc(titleName),
     `<div style="max-width:460px;margin:0 auto;text-align:left;background:#171724;border:1px solid #2a2a3a;border-radius:14px;padding:18px 18px 6px">
 <div style="font-weight:700;margin-bottom:4px;color:#fff">How to get your key (about 1 minute)</div>
 <div style="color:#999;font-size:13px;margin-bottom:16px">It's free. You never need to pay, sign up or download anything.</div>
@@ -1091,12 +1103,24 @@ function linkSheet(g: Game, origin: string) {
 
 async function gamesPage(url: URL, pass: string, editId = "", flash = "", bad = false) {
   const games = await allGames();
+  const hub = await hubLink();
+  const hubDest = `${url.origin}/claim?game=all`;
+  const hubBox = `<div class="card"><b>One key link for every game</b>
+<p class="muted">${hub ? `<span class="ok">✓ On.</span> Every game's key page (and the loader) sends people to this one link. The per-game key links below are ignored.` : `Off: each game uses its own key link. Paste one Linkvertise link here to use it for every game.`}</p>
+<form method="POST" action="/games">${hidden("pass", pass)}${hidden("act", "savehub")}
+<label>Key link for every game<input name="hub" value="${esc(hub)}" maxlength="200" placeholder="https://link-center.net/…"></label>
+<div class="row"><button>Save</button></div></form>
+<div class="muted" style="margin-top:10px">Linkvertise setup for this link</div>
+<div class="muted">Destination (target) URL</div><pre>${esc(hubDest)}</pre>
+<div class="muted">Title</div><pre>coobscripts key – every game</pre>
+<div class="muted">Description</div><pre>Get your free 24-hour key for every coobscripts script. One key works in every game we support.</pre>
+<p class="muted">Key page to share everywhere: <code>${esc(url.origin)}/getkey</code> (the old per-game ones still work and show the same thing). Empty the box and save to go back to one link per game.</p></div>`;
   const rows: string[] = [];
   for (const g of games) {
     const meta = await readMeta("script_" + g.id);
     const hasScript = meta ? true : ((await kv.get<number>(["script_" + g.id, "count"])).value || 0) > 0;
     const ticks = [
-      g.free ? `<span class="muted">keyless</span>` : g.link ? `<span class="ok">✓ key link</span>` : `<span class="warn">✗ key link</span>`,
+      g.free ? `<span class="muted">keyless</span>` : hub ? `<span class="ok">✓ key link (shared)</span>` : g.link ? `<span class="ok">✓ key link</span>` : `<span class="warn">✗ key link</span>`,
       (g.rules || "").trim() ? `<span class="ok">✓ detection</span>` : (g.free || g.id === "medieval" ? "" : `<span class="warn">✗ detection</span>`),
       hasScript ? `<span class="ok">✓ script${meta?.v ? " v" + esc(meta.v) : ""}</span>` : `<span class="warn">✗ script</span>`,
     ].filter(Boolean).join(" · ");
@@ -1113,9 +1137,9 @@ async function gamesPage(url: URL, pass: string, editId = "", flash = "", bad = 
 <label><input class="inl" type="checkbox" name="free" value="1" ${cur?.free ? "checked" : ""}>Keyless (anyone can run it, no key)</label>
 <div class="row"><button>Save game</button></div></form>
 ${cur ? `<div style="margin-top:10px">${postBtn("/games", pass, "Remove my changes / delete", { act: "delgame", id: cur.id }, "danger sm", "Delete this game's saved settings? (built-in games go back to their starting values)")}</div>` : ""}
-${cur && !cur.free && cur.id !== "medieval" ? linkSheet(cur, url.origin) : ""}
+${cur && !cur.free && cur.id !== "medieval" && !hub ? linkSheet(cur, url.origin) : ""}
 <p class="muted">Rules help: <code>gameid:123</code> or <code>placeid:123</code> match the Roblox game; <code>RS&gt;Remotes&gt;Name</code> means “ReplicatedStorage → Remotes → Name exists” (WS = workspace, PG = your PlayerGui). A step written <code>**Name</code> searches everywhere below; <code>~text</code> matches any child whose name contains text.</p>`;
-  return shell("Games", `<h2>Games</h2>${navBar(pass)}${flash ? `<p class="${bad ? "bad" : "ok"}">${esc(flash)}</p>` : ""}${rows.join("")}${form}`);
+  return shell("Games", `<h2>Games</h2>${navBar(pass)}${flash ? `<p class="${bad ? "bad" : "ok"}">${esc(flash)}</p>` : ""}${hubBox}${rows.join("")}${form}`);
 }
 
 async function gamesPost(req: Request, url: URL) {
@@ -1123,6 +1147,14 @@ async function gamesPost(req: Request, url: URL) {
   const pass = String(form.get("pass") || "");
   if (!(await adminOk(pass))) return loginPage("Games", "/games", "Wrong password.");
   const act = String(form.get("act") || "");
+  if (act === "savehub") {
+    const link = String(form.get("hub") || "").trim();
+    if (link && !/^https:\/\/[^\s"'<>]{4,190}$/.test(link)) return gamesPage(url, pass, "", "The key link must start with https:// and have no spaces.", true);
+    await kv.set(["hublink"], link);
+    hubCache = null;
+    await audit("key link for every game", "games", link || "off");
+    return gamesPage(url, pass, "", link ? "Saved: every game now uses this one key link." : "Turned off: each game uses its own key link again.");
+  }
   if (act === "delgame") {
     const id = String(form.get("id") || "");
     await kv.delete(["game", id]);
@@ -1305,4 +1337,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v27
+// @coob-end v28
