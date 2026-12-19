@@ -1,4 +1,5 @@
-// coobscripts key server v29 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v30 — "the base" (Deno Deploy + Deno KV)
+// v30: the key page (getkey) has a clean Apple-style look: light + dark mode, grouped steps, sticky Get key button.
 // v29: Work.ink vs Linkvertise test, money per key, broken-game alerts, game status + news for every menu.
 // v28: one key link for every game (Games page). /getkey works with no game.
 // v27: player feedback. Scripts (menu v5) send it here; read it on the Feedback page.
@@ -25,7 +26,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v29";
+const VERSION = "v30";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -757,6 +758,47 @@ ${provHtml}
 }
 
 // ── key page (a normal page with a button, not a redirect — for ScriptBlox) ──
+// v30: clean Apple-style look (system font, grouped cards, light + dark mode, sticky Get key button)
+function appleShell(title: string, body: string, bar = "") {
+  return new Response(`<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark"><title>${title}</title>
+<style>
+:root{--bg:#f2f2f7;--card:#fff;--text:#000;--sub:rgba(60,60,67,.6);--sep:rgba(60,60,67,.18);--fill:rgba(120,120,128,.12);--blue:#007aff;--bar:rgba(242,242,247,.78)}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--text:#fff;--sub:rgba(235,235,245,.6);--sep:rgba(84,84,88,.6);--fill:rgba(120,120,128,.24);--blue:#0a84ff;--bar:rgba(0,0,0,.72)}}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:17px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",system-ui,sans-serif;-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}
+.wrap{max-width:520px;margin:0 auto;padding:calc(28px + env(safe-area-inset-top)) 20px calc(130px + env(safe-area-inset-bottom))}
+.logo{display:block;width:58px;height:auto;filter:drop-shadow(0 6px 14px rgba(91,33,182,.35))}
+.icon{width:64px;height:64px;border-radius:15px;background:linear-gradient(145deg,#8b5cf6,#4c1d95);display:flex;align-items:center;justify-content:center;color:#fff;font:800 34px/1 -apple-system,system-ui,sans-serif;box-shadow:0 6px 18px rgba(91,33,182,.35)}
+h1{font-size:34px;line-height:1.12;font-weight:700;letter-spacing:-.022em;margin:18px 0 6px}
+.lead{color:var(--sub);font-size:17px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0 30px}
+.chip{background:var(--card);border-radius:999px;padding:7px 13px;font-size:14px;font-weight:500}
+.chip i{font-style:normal;color:var(--blue);margin-right:5px}
+.sh{color:var(--sub);font-size:13px;text-transform:uppercase;letter-spacing:.02em;margin:0 16px 7px}
+.card{background:var(--card);border-radius:14px;overflow:hidden}
+.row{display:flex;gap:14px;padding:14px 16px}
+.row+.row{border-top:.5px solid var(--sep)}
+.n{flex:none;width:28px;height:28px;border-radius:50%;background:var(--fill);color:var(--blue);font-weight:600;font-size:15px;display:flex;align-items:center;justify-content:center;margin-top:1px}
+.t{font-size:16px;line-height:1.42}
+.t b{font-weight:600}
+.pic{margin-top:10px}
+.lv{display:inline-block;padding:8px 18px;border-radius:10px;background:#f28c0f;color:#fff;font-weight:600;font-size:14px}
+.opt{display:flex;justify-content:space-between;max-width:250px;padding:9px 13px;border-radius:10px;background:#fff;color:#1c1c1e;border:2px solid #f28c0f;font-size:14px}
+.skip{display:inline-block;padding:6px 13px;border-radius:14px;background:#48484a;color:#fff;font-size:13px}
+.key{font:600 14px ui-monospace,"SF Mono",Menlo,monospace;background:var(--fill);border-radius:6px;padding:1px 6px}
+.foot{color:var(--sub);font-size:13px;line-height:1.45;margin:9px 16px 0}
+.bar{position:fixed;left:0;right:0;bottom:0;background:var(--bar);-webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);border-top:.5px solid var(--sep);padding:12px 20px calc(12px + env(safe-area-inset-bottom))}
+.bar .in{max-width:520px;margin:0 auto}
+.go{display:block;text-align:center;background:var(--blue);color:#fff;text-decoration:none;font-weight:600;font-size:17px;padding:15px;border-radius:14px}
+.go:active{opacity:.75}
+.cap{text-align:center;color:var(--sub);font-size:12px;margin-top:7px}
+.empty{background:var(--card);border-radius:14px;padding:18px 16px;color:var(--sub);margin-top:24px}
+</style></head><body><div class="wrap">${body}</div>${bar}</body></html>`,
+    { headers: { "content-type": "text/html; charset=utf-8" } });
+}
+
 async function getKeyPage(url: URL) {
   const game = (url.searchParams.get("game") || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   const hub = await hubLink();
@@ -767,32 +809,27 @@ async function getKeyPage(url: URL) {
   if (hub && wk && Math.random() < 0.5) { link = wk; prov = "wk"; }
   if (link) { try { await bump(["kpv", dayStamp(), prov]); } catch { /* counting is best-effort */ } }
   const titleName = g ? gameName(game) : "coobscripts";
-  if (link === "") return html("Get your key — " + esc(titleName), `<p style="color:#999">The key link for this game is coming very soon. Check the Discord.</p>`);
-  if (!link) return html("Get your key", `<p style="color:#999">Unknown game.</p>`);
+  const head = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="136 118 684 786" class="logo" aria-label="coobscripts"><g stroke="#0b0814" stroke-width="4" stroke-linejoin="round"><polygon points="320,178 578,132 548,301" fill="#7a45ec"/><polygon points="578,132 548,301 674,373" fill="#9b6bff"/><polygon points="578,132 806,264 674,373" fill="#c7a8ff"/><polygon points="320,178 548,301 405,327" fill="#5a2bc4"/><polygon points="320,178 405,327 150,380" fill="#432098"/><polygon points="150,380 405,327 310,438" fill="#6a38d8"/><polygon points="150,380 310,438 150,643" fill="#8d5cf5"/><polygon points="310,438 310,585 150,643" fill="#b58cff"/><polygon points="150,643 310,585 318,845" fill="#9166f2"/><polygon points="310,585 405,697 318,845" fill="#6c3bd6"/><polygon points="318,845 405,697 578,890" fill="#4d27ac"/><polygon points="405,697 548,722 578,890" fill="#37197f"/><polygon points="548,722 806,760 578,890" fill="#5b2fc5"/><polygon points="548,722 674,650 806,760" fill="#7e4cee"/></g></svg><h1>Get your key</h1><p class="lead">${esc(titleName)}${g ? " · coobscripts" : ""}</p>`;
+  if (link === "") return appleShell("Get your key — " + esc(titleName), head + `<div class="empty">The key link for this game is coming very soon. Check the Discord.</div>`);
+  if (!link) return appleShell("Get your key", head + `<div class="empty">Unknown game.</div>`);
   // little copies of the buttons people will see on Linkvertise, so they know exactly what to tap
-  const OR = "#f28c0f";
-  const orange = (t: string) => `<span style="display:inline-block;margin-top:8px;padding:8px 18px;border-radius:10px;background:${OR};color:#fff;font-weight:600;font-size:13px">${t}</span>`;
-  const option = (l: string, r: string) => `<span style="display:flex;justify-content:space-between;margin-top:8px;padding:9px 12px;border-radius:10px;background:#fff;color:#222;border:2px solid ${OR};font-size:13px;max-width:240px"><span>${l}</span><b>${r}</b></span>`;
-  const skip = `<span style="display:inline-block;margin-top:8px;padding:6px 12px;border-radius:14px;background:#555;color:#fff;font-size:12px">Skip Ad ▸▏</span>`;
-  const step = (n: number, t: string, pic = "") =>
-    `<li style="display:flex;gap:12px;margin:0 0 16px"><span style="flex:none;width:26px;height:26px;border-radius:50%;background:${GOLD};color:#10101a;font-weight:700;display:flex;align-items:center;justify-content:center;font-size:14px">${n}</span><span style="line-height:1.45">${t}${pic ? "<br>" + pic : ""}</span></li>`;
-  const btn = `<a href="${esc(link)}" style="display:inline-block;padding:14px 30px;border-radius:12px;background:${GOLD};color:#10101a;font-weight:700;font-size:17px;text-decoration:none">Get key</a>`;
-  return html("Get your key — " + esc(titleName),
-    `<div style="max-width:460px;margin:0 auto;text-align:left;background:#171724;border:1px solid #2a2a3a;border-radius:14px;padding:18px 18px 6px">
-<div style="font-weight:700;margin-bottom:4px;color:#fff">How to get your key (about 1 minute)</div>
-<div style="color:#999;font-size:13px;margin-bottom:16px">It's free. You never need to pay, sign up or download anything.</div>
-<ol style="list-style:none;padding:0;margin:0;color:#ccc;font-size:15px">
-${step(1, "Tap <b>Get key</b> at the bottom of this page. Linkvertise opens.")}
-${step(2, "Tap the orange <b>Get access</b> button.", orange("Get access"))}
-${step(3, "Under <b>Choose how to continue</b>, scroll down past “OR” and tap <b>Watch Ads</b>. Don't pick “2 Days Trial” or the other plans, those are paid.", option("Watch Ads", "3 Ads"))}
-${step(4, "Tap <b>Continue</b>.", orange("Continue"))}
-${step(5, "An ad plays (it says <b>1/3</b> in its corner). Wait about 15 seconds until <b>Skip Ad</b> shows up in the corner of the ad, then tap it. This happens <b>3 times</b> (1/3, 2/3, 3/3). Don't tap “Learn more”. If the ad looks blank, just wait, Skip Ad still appears.", skip)}
-${step(6, "When it says <b>content is ready for you!</b>, tap <b>Open here</b>.", orange("Open here ↗"))}
-${step(7, "Your key appears (it starts with <b>COOB-</b>). Tap <b>Copy key</b>, paste it into the script menu and tap <b>Run</b>. One key works for every game for 24 hours.")}
-</ol>
-<p style="color:#999;font-size:13px;margin:0 0 14px">Stuck or sent back to the start? Open this page in Chrome or Safari instead of inside Discord, then try again.</p>
+  const lv = (t: string) => `<div class="pic"><span class="lv">${t}</span></div>`;
+  const step = (n: number, t: string, pic = "") => `<div class="row"><span class="n">${n}</span><div class="t">${t}${pic}</div></div>`;
+  const body = head + `
+<div class="chips"><span class="chip"><i>✓</i>Free</span><span class="chip"><i>✓</i>No sign-up</span><span class="chip"><i>✓</i>About 1 minute</span></div>
+<div class="sh">How it works</div>
+<div class="card">
+${step(1, "Tap <b>Get key</b> at the bottom of the screen. Linkvertise opens.")}
+${step(2, "Tap the orange <b>Get access</b> button.", lv("Get access"))}
+${step(3, "Under <b>Choose how to continue</b>, scroll past “OR” and tap <b>Watch Ads</b>. Skip “2 Days Trial” and the other plans, those are paid.", `<div class="pic"><span class="opt"><span>Watch Ads</span><b>3 Ads</b></span></div>`)}
+${step(4, "Tap <b>Continue</b>.", lv("Continue"))}
+${step(5, "An ad plays (<b>1/3</b> in its corner). After about 15 seconds <b>Skip Ad</b> appears, tap it. This happens <b>3 times</b>. Don't tap “Learn more”. If an ad looks blank, just wait.", `<div class="pic"><span class="skip">Skip Ad ▸▏</span></div>`)}
+${step(6, "When it says <b>content is ready for you!</b>, tap <b>Open here</b>.", lv("Open here ↗"))}
+${step(7, "Your key appears (it starts with <span class=\"key\">COOB-</span>). Tap <b>Copy key</b>, paste it into the script menu and tap <b>Run</b>.")}
 </div>
-<p style="margin-top:22px">${btn}</p>`);
+<p class="foot">Stuck, or sent back to the start? Open this page in Safari or Chrome instead of inside Discord, then try again.</p>`;
+  const bar = `<div class="bar"><div class="in"><a class="go" href="${esc(link)}">Get key</a><div class="cap">Opens Linkvertise · one key works in every game for 24 hours</div></div></div>`;
+  return appleShell("Get your key — " + esc(titleName), body, bar);
 }
 
 // ── private page: make a 48-hour key by hand (for people the key link failed) ──
@@ -1466,4 +1503,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v29
+// @coob-end v30
