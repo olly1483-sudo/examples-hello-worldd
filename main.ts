@@ -1,4 +1,6 @@
-// coobscripts key server v30 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v31 — "the base" (Deno Deploy + Deno KV)
+// v31: returning players: every Roblox account that uses a key is counted, so the usage page shows how many
+//      people came back for a 2nd, 3rd, 5th, 10th key, new vs returning per day, and your most loyal players.
 // v30: the key page (getkey) has a clean Apple-style look: light + dark mode, grouped steps, sticky Get key button.
 // v29: Work.ink vs Linkvertise test, money per key, broken-game alerts, game status + news for every menu.
 // v28: one key link for every game (Games page). /getkey works with no game.
@@ -26,7 +28,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v30";
+const VERSION = "v31";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -267,6 +269,7 @@ async function script(url: URL) {
     data.id = id;
     const left = Math.max(60000, data.made + life - Date.now());
     await kv.set(["key", key], data, { expireIn: left });
+    try { await countKeyUser(id); } catch { /* counting is best-effort */ }
   }
 
   await trackRun(game, id, false);
@@ -544,6 +547,18 @@ async function hubLinkWk(): Promise<string> {
   wkCache = { at: Date.now(), link };
   return link;
 }
+// v31: how many keys each Roblox account has used (kept a year), plus new vs returning per day
+type KeyUser = { n: number; first: number; last: number };
+async function countKeyUser(id: string) {
+  if (!/^[0-9]{1,20}$/.test(id)) return;
+  const k = ["keyuser", id];
+  const cur = (await kv.get<KeyUser>(k)).value;
+  const now = Date.now();
+  const next: KeyUser = cur ? { n: cur.n + 1, first: cur.first, last: now } : { n: 1, first: now, last: now };
+  await kv.set(k, next, { expireIn: 365 * 86400 * 1000 });
+  await bump([cur ? "keyagain" : "keyfirst", dayStamp()]);
+}
+
 async function bump(key: Deno.KvKey) {
   const c = (await kv.get<number>(key)).value || 0;
   await kv.set(key, c + 1, { expireIn: 40 * 86400 * 1000 });
@@ -736,6 +751,42 @@ ${prov.wk.opens > 0 ? `<label style="font-size:13px;color:#bbb">Work.ink $ <inpu
 <button style="padding:7px 12px;border:0;border-radius:8px;background:${GOLD};font-weight:700">Work it out</button></form>
 <div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Site</th><th>Key page opens</th><th>Keys</th><th>Finished</th><th>Earned</th><th>$ per key</th><th>$ per 1000 opens</th></tr>${provRows}</table></div>
 <p style="color:#777;font-size:12px">Counting started with server v29, so the first week is partial.</p>`;
+  // v31: returning players
+  const users: { id: string; v: KeyUser }[] = [];
+  for await (const e of kv.list<KeyUser>({ prefix: ["keyuser"] })) {
+    if (e.value && typeof e.value.n === "number") users.push({ id: String(e.key[1]), v: e.value });
+  }
+  const atLeast = (n: number) => users.filter((u) => u.v.n >= n).length;
+  const totalUsers = users.length;
+  const back = atLeast(2);
+  const pct = (a: number) => totalUsers ? Math.round((a / totalUsers) * 100) + "%" : "—";
+  const ago = (t: number) => {
+    const h = (now - t) / 3600000;
+    return h < 1 ? "just now" : h < 24 ? Math.round(h) + "h ago" : Math.round(h / 24) + "d ago";
+  };
+  const dayRows = (await Promise.all(days.map(async (d) => {
+    const nw = (await kv.get<number>(["keyfirst", d])).value || 0;
+    const ag = (await kv.get<number>(["keyagain", d])).value || 0;
+    const share = nw + ag ? Math.round((ag / (nw + ag)) * 100) + "%" : "—";
+    return `<tr><td>${d}</td><td>${nw}</td><td>${ag}</td><td>${share}</td></tr>`;
+  }))).join("");
+  const loyal = users.sort((a, b) => b.v.n - a.v.n || b.v.last - a.v.last).slice(0, 15).map((u) =>
+    `<tr><td>${esc(u.id)}</td><td>${u.v.n}</td><td>${ago(u.v.first)}</td><td>${ago(u.v.last)}</td></tr>`
+  ).join("") || `<tr><td colspan="4" style="color:#777">nobody yet</td></tr>`;
+  const card = (label: string, value: string, sub: string) =>
+    `<div style="flex:1;min-width:120px;background:#15151f;border:1px solid #2a2a3a;border-radius:12px;padding:10px 12px"><div style="color:#999;font-size:12px">${label}</div><div style="font-size:22px;font-weight:700;color:${GOLD}">${value}</div><div style="color:#777;font-size:12px">${sub}</div></div>`;
+  const returnHtml = `<h3 style="color:${GOLD};margin:18px 0 6px">Returning players</h3>
+<p style="color:#999;font-size:12px;margin:0 0 8px">Counts Roblox accounts that actually used a key (owner and premium keys not counted). Counting started with server v31.</p>
+<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+${card("People with a key", String(totalUsers), "all time")}
+${card("Came back (2+ keys)", String(back), pct(back) + " of everyone")}
+${card("3+ keys", String(atLeast(3)), pct(atLeast(3)))}
+${card("5+ keys", String(atLeast(5)), pct(atLeast(5)))}
+${card("10+ keys", String(atLeast(10)), pct(atLeast(10)))}
+</div>
+<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Day</th><th>New people</th><th>Returning people</th><th>Returning share</th></tr>${dayRows}</table></div>
+<h3 style="color:${GOLD};font-size:15px">Most loyal players</h3>
+<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Roblox user ID</th><th>Keys used</th><th>First key</th><th>Latest key</th></tr>${loyal}</table></div>`;
   const tableCss = `border-collapse:collapse;font-size:13px;width:100%`;
   const cell = `border:1px solid #2a2a3a;padding:7px 9px;text-align:left`;
   return new Response(
@@ -748,6 +799,7 @@ ${prov.wk.opens > 0 ? `<label style="font-size:13px;color:#bbb">Work.ink $ <inpu
 ${alertsHtml}
 <p style="font-size:16px">Active last hour: <b style="color:${GOLD}">${activeHour}</b> &nbsp;·&nbsp; last 24h: <b style="color:${GOLD}">${activeDay}</b></p>
 ${provHtml}
+${returnHtml}
 <h3 style="color:${GOLD};font-size:15px">Unique users per day</h3>
 <div style="overflow-x:auto"><table style="${tableCss}"><tr><th>Day</th>${head || "<th>—</th>"}</tr>${body7}</table></div>
 <h3 style="color:${GOLD};font-size:15px">Who ran what, most recent first</h3>
@@ -1503,4 +1555,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v30
+// @coob-end v31
