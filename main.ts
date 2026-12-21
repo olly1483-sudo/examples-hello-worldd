@@ -1,4 +1,6 @@
-// coobscripts key server v38 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v39 — "the base" (Deno Deploy + Deno KV)
+// v39: the errors link ends with a "fresh copy" link (a new number each time), so Claude can always read the
+//      latest errors instead of a copy its reader saved up to 15 minutes ago.
 // v38: a read-only errors link (/errors.txt?token=…) to give to Claude. It only shows errors; it can't change
 //      anything. The link is on the Errors page, with a button to make a new one (the old one stops working).
 // v37: error reports and key timer. Loader v19 sends script errors to /report; they're grouped on the new Errors
@@ -50,7 +52,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v38";
+const VERSION = "v39";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -1919,6 +1921,9 @@ async function errorsText(url: URL) {
       `  error: ${e.m}`, "");
   });
   if (!list.length) lines.push("No errors reported.");
+  // v39: a new address every time, so a reader that saves pages can always get the latest copy
+  const fresh = `${url.origin}/errors.txt?token=${encodeURIComponent(given)}&fresh=${Date.now().toString(36)}${Math.floor(Math.random() * 1e6).toString(36)}`;
+  lines.push("", `Fresh copy (newest errors): ${fresh}`);
   return new Response(lines.join("\n"), { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex" } });
 }
 
@@ -2010,4 +2015,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v38
+// @coob-end v39
