@@ -1,4 +1,9 @@
-// coobscripts key server v39 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v40 — "the base" (Deno Deploy + Deno KV)
+// v40: speed and quota. Scripts are kept in memory instead of being read from the database on every launch.
+//      The shared menu and Universal are sent as a tiny starter that uses the copy already on the player's device and
+//      only downloads the full file when you've uploaded a new version. The leak check no longer makes every script
+//      wait for an extra request. Counters can't lose counts when two people arrive at once, one finished link can
+//      never give two keys, and error reports show the right line numbers and versions.
 // v39: the errors link ends with a "fresh copy" link (a new number each time), so Claude can always read the
 //      latest errors instead of a copy its reader saved up to 15 minutes ago.
 // v38: a read-only errors link (/errors.txt?token=…) to give to Claude. It only shows errors; it can't change
@@ -52,7 +57,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v39";
+const VERSION = "v40";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -152,11 +157,12 @@ function json(data: unknown) {
 function randomKey(prefix = "COOB-") {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   let s = "";
-  for (let i = 0; i < 16; i++) s += chars[Math.floor(Math.random() * chars.length)];
+  for (const b of crypto.getRandomValues(new Uint8Array(16))) s += chars[b % 32];     // 32 letters, so every one is equally likely
   return prefix + s;
 }
 
 async function saveChunked(slot: string, content: string) {
+  slotCache.delete(slot);
   const parts: string[] = [];
   for (let i = 0; i < content.length; i += CHUNK_SIZE) parts.push(content.slice(i, i + CHUNK_SIZE));
   const oldCount = (await kv.get<number>([slot, "count"])).value || 0;
@@ -168,6 +174,7 @@ async function saveChunked(slot: string, content: string) {
     op.set([slot, "count"], parts.length);
     const r = await op.commit();
     if (!r.ok) throw new Error("the database refused the save, try again");
+    slotCache.delete(slot);
     return;
   }
   for (let i = 0; i < Math.max(oldCount, parts.length); i++) {
@@ -175,6 +182,7 @@ async function saveChunked(slot: string, content: string) {
     else await kv.delete([slot, "part", i]);
   }
   await kv.set([slot, "count"], parts.length);
+  slotCache.delete(slot);
 }
 
 async function loadChunked(slot: string): Promise<string | null> {
@@ -190,15 +198,44 @@ async function loadChunked(slot: string): Promise<string | null> {
     if (v == null) return null;
     out += v;
   }
-  for (let i = 9; i < count; i++) {          // very long scripts: the rest one by one
-    const p = await kv.get<string>([slot, "part", i]);
-    if (p.value == null) return null;
-    out += p.value;
+  if (count > 9) {                            // very long scripts: the rest at the same time
+    const rest = await Promise.all(Array.from({ length: count - 9 }, (_, i) => kv.get<string>([slot, "part", i + 9])));
+    for (const p of rest) {
+      if (p.value == null) return null;
+      out += p.value;
+    }
   }
   return out;
 }
 
+// v40: live scripts kept in memory. For 15 seconds the copy is used as it is; after that one small read checks
+// whether a new version was uploaded, and only then is the whole script read again.
+type SlotEnt = { at: number; read: number; src: string | null; mark: string; hash: string; bytes: number; ver: string };
+const slotCache = new Map<string, SlotEnt>();
+const slotLoading = new Map<string, Promise<SlotEnt>>();
+async function liveSlot(slot: string): Promise<SlotEnt> {
+  const now = Date.now();
+  const have = slotCache.get(slot);
+  if (have && now - have.at < 15000) return have;
+  const busy = slotLoading.get(slot);
+  if (busy) return busy;
+  const p = (async () => {
+    const m = (await kv.get<Meta>(["meta", slot])).value;
+    const mark = m ? `${m.hash}|${m.at}` : "";
+    // the 10-minute limit is only a safety net, in case a copy was read in the middle of an upload
+    if (have && have.src && mark === have.mark && now - have.read < (mark ? 600000 : 60000)) { have.at = now; return have; }
+    const src = await loadChunked(slot);
+    const ent: SlotEnt = { at: now, read: now, src, mark, hash: src ? await sha8(src) : "",
+      bytes: src ? new TextEncoder().encode(src).length : 0, ver: m?.v || (src ? parseHeader(src)?.version || "" : "") };
+    if (src) slotCache.set(slot, ent);
+    return ent;
+  })().finally(() => slotLoading.delete(slot));
+  slotLoading.set(slot, p);
+  return p;
+}
+
 async function deleteChunked(slot: string) {
+  slotCache.delete(slot);
   const count = (await kv.get<number>([slot, "count"])).value || 0;
   for (let i = 0; i < count; i++) await kv.delete([slot, "part", i]);
   await kv.delete([slot, "count"]);
@@ -210,7 +247,7 @@ async function serveSlot(slot: string, wantTest: boolean): Promise<string | null
     const t = await loadChunked(slot + "~test");
     if (t) return t;
   }
-  return await loadChunked(slot);
+  return (await liveSlot(slot)).src;
 }
 
 async function verifyHash(hash: string) {
@@ -244,14 +281,19 @@ function dayStamp(d = new Date()) {
   return d.toISOString().slice(0, 10);
 }
 
+const lastTrack = new Map<string, number>();
 async function trackRun(game: string, id: string, owner: boolean) {
   const slot = game || "medieval";
   const day = dayStamp();
+  // v40: AFK farms start the script again every round; once every 10 minutes per player is enough to count them
+  const tk = `${day}|${slot}|${id}`, was = lastTrack.get(tk) || 0;
+  if (Date.now() - was < 600000) return;
+  if (lastTrack.size > 5000) lastTrack.clear();
+  lastTrack.set(tk, Date.now());
   const seen = await kv.get(["seen", day, slot, id]);
   if (!seen.value) {
     await kv.set(["seen", day, slot, id], { t: Date.now(), owner }, { expireIn: 30 * 86400 * 1000 });
-    const c = (await kv.get<number>(["runs", day, slot])).value || 0;
-    await kv.set(["runs", day, slot], c + 1, { expireIn: 40 * 86400 * 1000 });
+    await bump(["runs", day, slot]);
   }
   await kv.set(["last", slot, id], { t: Date.now(), owner }, { expireIn: 7 * 86400 * 1000 });
 }
@@ -315,7 +357,13 @@ async function claim(req: Request, url: URL, ip: string) {
     return msg("Link not verified",
       `Go back and finish every step of the key link.<br><br><span class="small">status ${v.status} · ${v.body || "empty"}</span>`);
   }
-  await kv.set(["hash", hash], true, { expireIn: 3600 * 1000 });
+  // one step that only one visitor can win, so opening a finished link twice at the same moment gives one key
+  const first = await kv.atomic().check({ key: ["hash", hash], versionstamp: null }).set(["hash", hash], true, { expireIn: 3600 * 1000 }).commit();
+  if (!first.ok) {
+    await secBump("reused");
+    await logClaim("reused");
+    return msg("Link already used", "That link was already redeemed. Start again from the key link to get a fresh key.");
+  }
   await kv.set(ipKey, used + 1, { expireIn: 2 * 3600 * 1000 });
   await secBump("claimed");
   if (sid) { try { await kv.delete(["sess", sid]); } catch { /* fine */ } }
@@ -324,8 +372,7 @@ async function claim(req: Request, url: URL, ip: string) {
   await kv.set(["key", key], { made: Date.now(), id: null }, { expireIn: KEY_HOURS * 3600 * 1000 });
   const game = (url.searchParams.get("game") || "").toLowerCase().replace(/[^a-z0-9]/g, "");
   const day = dayStamp();
-  const c = (await kv.get<number>(["claims", day, game || "medieval"])).value || 0;
-  await kv.set(["claims", day, game || "medieval"], c + 1, { expireIn: 40 * 86400 * 1000 });
+  await bump(["claims", day, game || "medieval"]);
   try { await bump(["claimsrc", day, isWorkInk ? "wk" : "lv"]); } catch { /* best-effort */ }
   return keyPage(key);
 }
@@ -334,14 +381,15 @@ async function script(url: URL) {
   const key = (url.searchParams.get("key") || "").trim().toUpperCase();
   const id = (url.searchParams.get("id") || "").trim();
   const game = (url.searchParams.get("game") || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+  // v40: older scripts ask for the shared menu here. It's keyless, so it never needed a key, a count or the leak check.
+  if (KEYLESS_FILES.includes(game)) return free(url);
   if (!key || !id) return text("ERR:missing key");
 
   const slot = game ? "script_" + game : "script";
   const wantTest = url.searchParams.get("ch") === "test";
 
   if (OWNER_KEYS.includes(key)) {
-    await trackRun(game, id, true);
-    const s = await serveSlot(slot, wantTest);
+    const [s] = await Promise.all([serveSlot(slot, wantTest), quiet(trackRun(game, id, true))]);
     return text(s || `ERR:no script uploaded for ${game || "this game"} yet`);
   }
 
@@ -353,9 +401,9 @@ async function script(url: URL) {
   if (data.lifetime) {
     if (data.id && data.id !== id) return text("ERR:this key is locked to another Roblox account");
     if (!data.id) { data.id = id; await kv.set(["key", key], data); }
-    await trackRun(game, id, false);
-    const s = await loadChunked(slot);
-    return text(s ? guard(s, key, game) : `ERR:no script uploaded for ${game || "this game"} yet`);
+    const [ent] = await Promise.all([liveSlot(slot), quiet(trackRun(game, id, false))]);
+    const s = ent.src;
+    return text(s ? guard(s, key, game, id, 0) : `ERR:no script uploaded for ${game || "this game"} yet`);
   }
 
   const life = (data.hours || KEY_HOURS) * 3600 * 1000;
@@ -369,28 +417,65 @@ async function script(url: URL) {
     data.id = id;
     const left = Math.max(60000, data.made + life - Date.now());
     await kv.set(["key", key], data, { expireIn: left });
-    try { await countKeyUser(id); } catch { /* counting is best-effort */ }
-    try { await secBump("used"); } catch { /* best-effort */ }
+    await Promise.all([quiet(countKeyUser(id)), quiet(secBump("used"))]);
   }
 
-  await trackRun(game, id, false);
-  const s = await loadChunked(slot);
-  return text(s ? guard(s, key, game) : `ERR:no script uploaded for ${game || "this game"} yet`);
+  const [ent] = await Promise.all([liveSlot(slot), quiet(trackRun(game, id, false))]);
+  const s = ent.src;
+  return text(s ? guard(s, key, game, id, Math.floor((data.made + life) / 1000)) : `ERR:no script uploaded for ${game || "this game"} yet`);
 }
 
-// v32: the check put on top of every game script. The key is written into the copy that is sent, so if someone
-// posts that copy, it only works for the account the key is locked to. If the server can't be reached the script
-// still runs (a server hiccup should never stop real players).
-function guard(src: string, key: string, game: string) {
-  const host = "https://examples-hello-worldd.olly1483.deno.net";
-  const head = `do local __k, __g = ${JSON.stringify(key)}, ${JSON.stringify(game)}
-local __ok, __r = pcall(function() return game:HttpGet("${host}/check?key=" .. __k .. "&game=" .. __g .. "&id=" .. tostring(game:GetService("Players").LocalPlayer.UserId)) end)
-if __ok and type(__r) == "string" and __r:sub(1, 2) == "NO" then
-pcall(function() game:GetService("StarterGui"):SetCore("SendNotification", { Title = "coobscripts", Text = "This copy isn't linked to your key. Get the real one free at ${host}/getkey", Duration = 12 }) end)
-warn("[coobscripts] this copy isn't linked to your key: get the real one free at ${host}/getkey")
-return end end
-`;
+// counting must never stop somebody getting their script
+async function quiet(p: Promise<unknown>) { try { await p; } catch { /* best-effort */ } }
+
+// The check put on top of every game script. The account the key belongs to is written into the copy that is sent, so
+// a posted copy stops for everyone else straight away.
+// v40: it compares the account on the device instead of asking the server first, so scripts start faster. The server is
+// only asked when the copy looks out of date (and if it can't be reached, the script still runs). It's all on ONE line
+// in front of the script's first line, so line numbers in error reports match the file you uploaded.
+const HOST = "https://examples-hello-worldd.olly1483.deno.net";
+function guard(src: string, key: string, game: string, id: string, exp: number) {
+  const ask = `game:HttpGet("${HOST}/check?key=" .. __k .. "&game=" .. __g .. "&id=" .. __me)`;
+  const head = [
+    `do local __k, __g, __id, __exp = ${JSON.stringify(key)}, ${JSON.stringify(game)}, ${JSON.stringify(id.replace(/[^0-9]/g, ""))}, ${exp}`,
+    `local __me = tostring(game:GetService("Players").LocalPlayer.UserId)`,
+    `local __bad = __me ~= __id`,
+    `if __bad then task.spawn(function() pcall(function() ${ask} end) end)`,
+    `elseif __exp > 0 and os.time() > __exp + 60 then local __ok, __r = pcall(function() return ${ask} end) __bad = __ok and type(__r) == "string" and __r:sub(1, 2) == "NO" end`,
+    `if __bad then pcall(function() game:GetService("StarterGui"):SetCore("SendNotification", { Title = "coobscripts", Text = "This copy isn't linked to your key. Get the real one free at ${HOST}/getkey", Duration = 12 }) end)`,
+    `warn("[coobscripts] this copy isn't linked to your key: get the real one free at ${HOST}/getkey") return end end `,
+  ].join(" ");
   return head + src;
+}
+
+// v40: the menu and Universal are big and rarely change, so players get this small starter. It runs the copy saved on
+// the device when it's the live version, and downloads (and saves) the full file when it isn't.
+const KEYLESS_FILES = ["universal", "ui"];
+function starter(game: string, e: SlotEnt) {
+  const file = `coob_file_${game}_`, name = `${file}${e.hash}.lua`;
+  return `-- @coob game=${game} version=${e.ver || "0"} name="${game === "ui" ? "Shared menu" : "Universal"} (starter)"
+-- The full file is saved on this device and only downloaded again when there's a new version.
+local FILE, SIZE, LAST = "${name}", ${e.bytes}, "${file}last.txt"
+local src
+pcall(function() if isfile(FILE) then src = readfile(FILE) end end)
+if type(src) ~= "string" or #src ~= SIZE then
+    src = game:HttpGet("${HOST}/free?game=${game}&full=${e.hash}")
+    if type(src) == "string" and #src == SIZE then
+        pcall(function()
+            local old = isfile(LAST) and readfile(LAST) or ""
+            writefile(FILE, src)
+            writefile(LAST, FILE)
+            if old ~= "" and old ~= FILE and old:sub(1, ${file.length}) == "${file}" and isfile(old) then delfile(old) end
+        end)
+    end
+end
+if type(src) ~= "string" or src:sub(1, 4) == "ERR:" then error("couldn't download, check your connection and run it again", 0) end
+local named, f, why = pcall(loadstring, src, "=coob_${game}")
+if not named or (not f and not why) then f, why = loadstring(src) end
+if not f then error("couldn't start: " .. tostring(why), 0) end
+return f(...)
+-- @coob-end
+`;
 }
 
 // /check: is this key real, still valid, and locked to this Roblox account? Answers OK or NO.
@@ -416,16 +501,23 @@ async function free(url: URL) {
   const id = (url.searchParams.get("id") || "").trim().slice(0, 20);
   const game = (url.searchParams.get("game") || "").trim().toLowerCase().replace(/[^a-z0-9]/g, "");
   if (!FREE_GAMES.includes(game) && !(await getGame(game))?.free) return text("ERR:that script isn't keyless");
-  if (id && /^[0-9]+$/.test(id) && game !== "ui") await trackRun(game, id, false);
   const wantTest = url.searchParams.get("ch") === "test" && isOwnerKey(url.searchParams.get("key") || "");
+  if (KEYLESS_FILES.includes(game) && !wantTest) {
+    const [e] = await Promise.all([liveSlot("script_" + game),
+      id && /^[0-9]+$/.test(id) && game !== "ui" ? quiet(trackRun(game, id, false)) : null]);
+    if (!e.src) return text(`ERR:no script uploaded for ${game} yet`);
+    return text(url.searchParams.has("full") ? e.src : starter(game, e));
+  }
+  if (id && /^[0-9]+$/.test(id) && game !== "ui") await quiet(trackRun(game, id, false));
   const s = await serveSlot("script_" + game, wantTest);
   return text(s || `ERR:no script uploaded for ${game} yet`);
 }
 
 async function loader(url: URL) {
   const wantTest = url.searchParams.get("ch") === "test" && isOwnerKey(url.searchParams.get("key") || "");
-  const s = await serveSlot("loader", wantTest);
-  return text(s || "warn('loader not uploaded')");
+  // v40: the games list goes out with the loader (v21+ uses it), which saves everyone one request at the start
+  const [s, list] = await Promise.all([serveSlot("loader", wantTest), gamesText()]);
+  return text(s ? `_G.CoobGames = [==[${list}]==] ` + s : "warn('loader not uploaded')");
 }
 
 // ── Don't Say The Obvious: shared learning ────────────────────────────
@@ -468,12 +560,11 @@ async function dsoPush(req: Request) {
     }
     await kv.set(["dso", p], cur);
   }
-  pullCache = null;
   return json({ ok: true, saved: items.length });
 }
 
 async function dsoPull() {
-  if (pullCache && Date.now() - pullCache.at < 60000) {
+  if (pullCache && Date.now() - pullCache.at < 300000) {
     return new Response(pullCache.body, { headers: { "content-type": "application/json" } });
   }
   const out: Record<string, Record<string, number>> = {};
@@ -501,18 +592,21 @@ async function ftwPush(req: Request) {
   const good = [...new Set(take(body.good))];
   const bad = [...new Set(take(body.bad))];
   for (const [list, field] of [[good, "g"], [bad, "b"]] as const) {
-    for (const w of list) {
-      const cur = (await kv.get<FtwEntry>(["ftw", w])).value || { g: 0, b: 0 };
-      cur[field] = Math.min(cur[field] + 1, 100000);
-      await kv.set(["ftw", w], cur);
+    for (let i = 0; i < list.length; i += 20) {
+      await Promise.all(list.slice(i, i + 20).map(async (w) => {
+        const cur = (await kv.get<FtwEntry>(["ftw", w])).value || { g: 0, b: 0 };
+        // the lists only care about "accepted at least once" and "rejected twice", so a settled word needs no more saving
+        if (field === "g" ? cur.g >= 3 : (cur.g > 0 || cur.b >= 3)) return;
+        cur[field]++;
+        await kv.set(["ftw", w], cur);
+      }));
     }
   }
-  if (good.length || bad.length) ftwCache = null;
   return json({ ok: true, good: good.length, bad: bad.length });
 }
 
 async function ftwPull() {
-  if (ftwCache && Date.now() - ftwCache.at < 60000) {
+  if (ftwCache && Date.now() - ftwCache.at < 300000) {
     return new Response(ftwCache.body, { headers: { "content-type": "application/json" } });
   }
   const good: string[] = [], bad: string[] = [];
@@ -607,12 +701,11 @@ async function mtlPush(req: Request) {
     }
     try { await kv.set([MTL3, name], next); saved++; } catch { /* one odd logo can't stop the rest */ }
   }
-  if (saved > 0) mtlCache = null;
   return json({ ok: true, saved });
 }
 
 async function mtlPull() {
-  if (mtlCache && Date.now() - mtlCache.at < 60000) {
+  if (mtlCache && Date.now() - mtlCache.at < 300000) {
     return new Response(mtlCache.body, { headers: { "content-type": "application/json" } });
   }
   await mtlMigrate();
@@ -693,8 +786,12 @@ async function countKeyUser(id: string) {
 }
 
 async function bump(key: Deno.KvKey) {
-  const c = (await kv.get<number>(key)).value || 0;
-  await kv.set(key, c + 1, { expireIn: 40 * 86400 * 1000 });
+  for (let go = 0; go < 6; go++) {            // if somebody else counted at the same moment, read again and retry
+    const e = await kv.get<number>(key);
+    const r = await kv.atomic().check(e).set(key, (Number(e.value) || 0) + 1, { expireIn: 40 * 86400 * 1000 }).commit();
+    if (r.ok) return;
+    await sleep(5 + Math.random() * 30);
+  }
 }
 // v36: read many counters at once (the database answers up to 10 per call; batches run side by side)
 async function getNums(keys: Deno.KvKey[]): Promise<number[]> {
@@ -1507,7 +1604,7 @@ async function adminSave(form: FormData) {
   };
   if (channel === "test") await publishTest(slot, content, meta);
   else await publishLive(slot, content, meta, force && problems.length ? "save (forced)" : "save");
-  return uploadPage({ pass, notes, done: { slot, channel, meta, replaced: liveMeta, forced: force && problems.length > 0 } });
+  return uploadPage({ pass, notes, done: { slot, channel, meta, replaced: liveMeta ?? undefined, forced: force && problems.length > 0 } });
 }
 
 async function adminPost(req: Request) {
@@ -1724,11 +1821,14 @@ async function gamesPost(req: Request, url: URL) {
 }
 
 // the list the loader downloads (no key links in it)
-async function gamesJson() {
+async function gamesText() {
   let list: Game[];
   try { list = await allGames(); } catch { list = SEED_GAMES; }
   const games = list.filter((g) => (g.rules || "").trim()).map((g) => ({ id: g.id, name: g.name, rules: ruleLines(g.rules || "") }));
-  return new Response(JSON.stringify({ v: 1, games }), {
+  return JSON.stringify({ v: 1, games }).replace(/\]=/g, "]\\u003d");
+}
+async function gamesJson() {
+  return new Response(await gamesText(), {
     headers: { "content-type": "application/json", "cache-control": "public, max-age=30" },
   });
 }
@@ -1780,7 +1880,7 @@ async function feedbackPage(pass: string, filter = "", flash = "") {
   const unread = items.filter((i) => !i.v.read).length;
   const badge = (k: string) => k === "bug" ? `<b class="bad">BUG</b>` : k === "idea" ? `<b class="ok">IDEA</b>` : `<b class="muted">OTHER</b>`;
   const cards = shown.map((i) => {
-    const f = i.v; const id = `${i.key[1]}:${i.key[2]}`;
+    const f = i.v; const id = `${String(i.key[1])}:${String(i.key[2])}`;
     return `<div class="card" style="${f.read ? "opacity:.6" : ""}">${badge(f.kind)} <b>${esc(f.title || "?")}</b> ${f.v ? "v" + esc(f.v) : ""} <span class="muted">· ${rel(f.at)}${f.ex ? " · " + esc(f.ex) : ""}</span>
 <div style="margin:8px 0;white-space:pre-wrap;word-break:break-word">${esc(f.msg)}</div>
 ${f.contact ? `<div class="muted">Contact: ${esc(f.contact)}</div>` : ""}
@@ -1820,7 +1920,8 @@ type ErrSig = { g: string; v: string; m: string; n: number; first: number; last:
 const ERR_PER_HOUR = 60;   // per connection, so one broken loop can't flood the page
 async function reportIn(url: URL, ip: string) {
   const g = clip(url.searchParams.get("g"), 30).toLowerCase().replace(/[^a-z0-9_]/g, "") || "?";
-  const v = clip(url.searchParams.get("v"), 12).replace(/[^0-9a-z.]/gi, "");
+  let v = clip(url.searchParams.get("v"), 12).replace(/[^0-9a-z.]/gi, "");
+  if (!v && /^[a-z0-9]+$/.test(g)) { try { v = (await liveSlot(g === "loader" ? "loader" : "script_" + g)).ver; } catch { /* unknown */ } }
   const m = clip(url.searchParams.get("m"), 400);
   const x = clip(url.searchParams.get("x"), 40) || "unknown";
   const id = clip(url.searchParams.get("id"), 20).replace(/[^0-9]/g, "");
@@ -2015,4 +2116,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v39
+// @coob-end v40
