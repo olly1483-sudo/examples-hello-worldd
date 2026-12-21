@@ -1,4 +1,10 @@
-// coobscripts key server v34 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v36 — "the base" (Deno Deploy + Deno KV)
+// v36: private pages load much faster. The usage page reads everything at the same time instead of one thing after
+//      another, reads counters in batches, and keeps its big lists (who played, returning players) for a minute.
+//      The finished usage page is kept for 15 seconds, so going back to it is instant. Versions and Games read
+//      every game at once too.
+// v35: your private pages (admin upload, versions, games, feedback, usage, make key, premium) use the same clean
+//      Apple-style look as the key page: purple C, light + dark mode, white cards, blue buttons.
 // v34: every page a player can see (your key, and every "link not verified / too fast / start from the key page" message)
 //      uses the same clean Apple-style look as the key page, with the purple C logo, light + dark mode and a bottom button.
 // v33: stops bypass websites. The Get key button now goes through /go, which marks the browser and the time before
@@ -39,7 +45,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v34";
+const VERSION = "v36";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -82,12 +88,7 @@ function rel(ms: number) {
 function kb(n: number) { return (n / 1000).toFixed(n < 10000 ? 1 : 0) + " KB"; }
 
 function html(title: string, inner: string) {
-  return new Response(
-    `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<body style="background:${BG};color:#eee;font-family:system-ui,sans-serif;text-align:center;padding:48px 20px">
-<h2 style="color:${GOLD}">${title}</h2>${inner}</body>`,
-    { headers: { "content-type": "text/html; charset=utf-8" } },
-  );
+  return shell(title, `<h2>${title}</h2>${inner}`);
 }
 
 // v34: the purple faceted C, shared by every player page
@@ -688,6 +689,23 @@ async function bump(key: Deno.KvKey) {
   const c = (await kv.get<number>(key)).value || 0;
   await kv.set(key, c + 1, { expireIn: 40 * 86400 * 1000 });
 }
+// v36: read many counters at once (the database answers up to 10 per call; batches run side by side)
+async function getNums(keys: Deno.KvKey[]): Promise<number[]> {
+  const parts: Deno.KvKey[][] = [];
+  for (let i = 0; i < keys.length; i += 10) parts.push(keys.slice(i, i + 10));
+  const res = await Promise.all(parts.map((p) => kv.getMany<number[]>(p)));
+  return res.flat().map((e) => Number(e.value) || 0);
+}
+// v36: big lists kept in memory for a minute, so the usage page doesn't scan them on every open
+const scanCache = new Map<string, { at: number; p: Promise<unknown> }>();
+function cached<T>(name: string, ms: number, fn: () => Promise<T>): Promise<T> {
+  const c = scanCache.get(name);
+  if (c && Date.now() - c.at < ms) return c.p as Promise<T>;
+  const p = fn().catch((e) => { scanCache.delete(name); throw e; });
+  scanCache.set(name, { at: Date.now(), p });
+  return p;
+}
+const statsPageCache = new Map<string, { at: number; html: string }>();
 // v32: key protection counters, one per kind per day
 async function secBump(kind: string) {
   try { await bump(["sec", dayStamp(), kind]); } catch { /* counting is best-effort */ }
@@ -785,13 +803,13 @@ async function brokenAlerts(): Promise<Alert[]> {
   const days: string[] = [];
   for (let i = 0; i < 8; i++) days.push(dayStamp(new Date(Date.now() - i * 86400000)));
   const runs: Record<string, number[]> = {};
-  for (let i = 0; i < days.length; i++) {
-    for await (const e of kv.list<number>({ prefix: ["runs", days[i]] })) {
+  await Promise.all(days.map(async (day, i) => {
+    for await (const e of kv.list<number>({ prefix: ["runs", day] })) {
       const slot = String(e.key[2]);
       if (!runs[slot]) runs[slot] = new Array(days.length).fill(0);
       runs[slot][i] = e.value || 0;
     }
-  }
+  }));
   const now = new Date();
   const dayFrac = (now.getUTCHours() * 60 + now.getUTCMinutes()) / 1440;
   const list: Alert[] = [];
@@ -812,7 +830,7 @@ async function brokenAlerts(): Promise<Alert[]> {
 }
 function alertBox(list: Alert[]) {
   if (!list.length) return "";
-  return `<div class="card" style="border-color:#6b4a1a"><b class="warn">⚠ Check these games</b>${list.map((a) => `<div class="muted" style="margin-top:6px">${esc(a.text)}</div>`).join("")}
+  return `<div class="card alert"><b class="warn">⚠ Check these games</b>${list.map((a) => `<div class="muted" style="margin-top:6px">${esc(a.text)}</div>`).join("")}
 <div class="muted" style="margin-top:8px">Fixed it or it was a quiet day? Set its status on the Games page so players see “being fixed” in the menu meanwhile.</div></div>`;
 }
 
@@ -835,45 +853,77 @@ async function newsJson(url: URL) {
 
 async function statsPage(url: URL) {
   if (!ADMIN_TOKEN || !safeEq(url.searchParams.get("pass") || "", ADMIN_TOKEN)) {
-    const wrong = url.searchParams.has("pass") ? `<p style="color:#ff8a8a">Wrong password.</p>` : "";
+    const wrong = url.searchParams.has("pass") ? `<p style="color:var(--red)">Wrong password.</p>` : "";
     return html("Usage", `${wrong}<form method="GET" action="/stats" style="max-width:320px;margin:0 auto;text-align:left">
-<label style="color:#bbb">Password<input type="password" name="pass" required autofocus style="width:100%;box-sizing:border-box;padding:10px;margin:6px 0 12px;border-radius:8px;border:1px solid #3a3a4a;background:#15151f;color:#eee;font:inherit"></label>
-<button style="padding:10px 16px;border:0;border-radius:10px;background:${GOLD};font-weight:700">Open</button></form>`);
+<label style="color:var(--sub)">Password<input type="password" name="pass" required autofocus style="width:100%;box-sizing:border-box;padding:10px;margin:6px 0 12px;border-radius:8px;border:1px solid var(--sep);background:var(--card);color:var(--text);font:inherit"></label>
+<button style="width:100%">Open</button></form>`);
   }
   // v33: saving the bypass settings, then back to the plain page so the auto-refresh doesn't save them again
   if (url.searchParams.has("secmode")) {
     const mode = url.searchParams.get("secmode") === "block" ? "block" : "watch";
     const min = Math.max(0, Math.min(300, parseInt(url.searchParams.get("secmin") || "0") || 0));
     await kv.set(["seccfg"], { mode, min });
+    statsPageCache.clear();
     return new Response(null, { status: 303, headers: { location: "/stats?pass=" + encodeURIComponent(url.searchParams.get("pass") || "") } });
   }
-  await allGames();
+  // v36: the finished page is kept for 15 seconds (same settings in the address = same page)
+  const cacheKey = url.search;
+  const hit = statsPageCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 15000) {
+    return new Response(hit.html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+  }
   const days: string[] = [];
   for (let i = 0; i < 7; i++) days.push(dayStamp(new Date(Date.now() - i * 86400000)));
+  const now = Date.now();
 
+  // v36: start every read at once; each part below waits only for what it needs
+  const pGames = allGames();
+  const pRunsClaims = Promise.all(days.map(async (day) => {
+    const r: Record<string, number> = {}, c: Record<string, number> = {};
+    await Promise.all([
+      (async () => { for await (const e of kv.list<number>({ prefix: ["runs", day] })) r[String(e.key[2])] = e.value || 0; })(),
+      (async () => { for await (const e of kv.list<number>({ prefix: ["claims", day] })) c[String(e.key[2])] = e.value || 0; })(),
+    ]);
+    return { day, r, c };
+  }));
+  const pLast = cached("last", 45000, async () => {
+    const rows: { slot: string; id: string; t: number }[] = [];
+    for await (const e of kv.list<{ t: number; owner?: boolean }>({ prefix: ["last"] }, { batchSize: 1000 })) {
+      const v = e.value;
+      if (!v || v.owner) continue;
+      rows.push({ slot: String(e.key[1]), id: String(e.key[2]), t: v.t });
+    }
+    return rows;
+  });
+  const pProv = getNums(days.flatMap((d) => [["kpv", d, "lv"], ["kpv", d, "wk"], ["claimsrc", d, "lv"], ["claimsrc", d, "wk"]]));
+  const pAlerts = brokenAlerts();
+  const pUsers = cached("keyusers", 60000, async () => {
+    const list: { id: string; v: KeyUser }[] = [];
+    for await (const e of kv.list<KeyUser>({ prefix: ["keyuser"] }, { batchSize: 1000 })) {
+      if (e.value && typeof e.value.n === "number") list.push({ id: String(e.key[1]), v: e.value });
+    }
+    return list;
+  });
+  const pNewBack = getNums(days.flatMap((d) => [["keyfirst", d], ["keyagain", d]]));
+  const pSec = securityHtml(days, url);
+
+  await pGames;
   const runs: Record<string, Record<string, number>> = {};
   const claims: Record<string, Record<string, number>> = {};
   const slots = new Set<string>();
-  for (const day of days) {
-    runs[day] = {}; claims[day] = {};
-    for await (const e of kv.list<number>({ prefix: ["runs", day] })) {
-      const s = String(e.key[2]); slots.add(s); runs[day][s] = e.value || 0;
-    }
-    for await (const e of kv.list<number>({ prefix: ["claims", day] })) {
-      const s = String(e.key[2]); slots.add(s); claims[day][s] = e.value || 0;
-    }
+  for (const { day, r, c } of await pRunsClaims) {
+    runs[day] = r; claims[day] = c;
+    for (const s of Object.keys(r)) slots.add(s);
+    for (const s of Object.keys(c)) slots.add(s);
   }
 
-  const now = Date.now();
   let activeHour = 0, activeDay = 0;
   const rowsRecent: { slot: string; id: string; mins: number }[] = [];
-  for await (const e of kv.list<{ t: number; owner?: boolean }>({ prefix: ["last"] })) {
-    const v = e.value;
-    if (!v || v.owner) continue;
-    const mins = Math.round((now - v.t) / 60000);
+  for (const row of await pLast) {
+    const mins = Math.round((now - row.t) / 60000);
     if (mins < 60) activeHour++;
     if (mins < 1440) activeDay++;
-    rowsRecent.push({ slot: String(e.key[1]), id: String(e.key[2]), mins });
+    rowsRecent.push({ slot: row.slot, id: row.id, mins });
   }
   rowsRecent.sort((a, b) => a.mins - b.mins);
 
@@ -882,23 +932,22 @@ async function statsPage(url: URL) {
   const body7 = days.map((d) => {
     const cells = slotList.map((s) => {
       const r = runs[d][s] || 0, c = claims[d][s] || 0;
-      return `<td>${r}${c ? ` <span style="color:#777">(${c} keys)</span>` : ""}</td>`;
+      return `<td>${r}${c ? ` <span style="color:var(--sub)">(${c} keys)</span>` : ""}</td>`;
     }).join("");
     return `<tr><td>${d}</td>${cells}</tr>`;
   }).join("");
 
   const recentRows = rowsRecent.slice(0, 60).map((r) =>
     `<tr><td>${gameName(r.slot)}</td><td>${r.id}</td><td>${r.mins < 1 ? "just now" : r.mins < 60 ? r.mins + "m ago" : Math.round(r.mins / 60) + "h ago"}</td></tr>`
-  ).join("") || `<tr><td colspan="3" style="color:#777">nobody yet</td></tr>`;
+  ).join("") || `<tr><td colspan="3" style="color:var(--sub)">nobody yet</td></tr>`;
 
   // v29: key links, by provider (last 7 days) and money per key
   const prov: Record<string, { opens: number; keys: number }> = { lv: { opens: 0, keys: 0 }, wk: { opens: 0, keys: 0 } };
-  for (const day of days) {
-    for (const p of ["lv", "wk"]) {
-      prov[p].opens += (await kv.get<number>(["kpv", day, p])).value || 0;
-      prov[p].keys += (await kv.get<number>(["claimsrc", day, p])).value || 0;
-    }
-  }
+  const pv = await pProv;
+  days.forEach((_, i) => {
+    prov.lv.opens += pv[i * 4]; prov.wk.opens += pv[i * 4 + 1];
+    prov.lv.keys += pv[i * 4 + 2]; prov.wk.keys += pv[i * 4 + 3];
+  });
   const pass = url.searchParams.get("pass") || "";
   const earned: Record<string, number> = { lv: parseFloat(url.searchParams.get("lv") || ""), wk: parseFloat(url.searchParams.get("wk") || "") };
   const money = (n: number) => "$" + n.toFixed(n < 1 ? 3 : 2);
@@ -909,20 +958,17 @@ async function statsPage(url: URL) {
     const per1k = isFinite(e) && o.opens ? money((e / o.opens) * 1000) : "—";
     return `<tr><td>${p === "lv" ? "Linkvertise" : "Work.ink"}</td><td>${o.opens}</td><td>${o.keys}</td><td>${fin}</td><td>${isFinite(e) ? money(e) : "—"}</td><td>${perKey}</td><td>${per1k}</td></tr>`;
   }).join("");
-  const alertsHtml = (await brokenAlerts()).map((a) => `<p style="background:#2a2010;border:1px solid #6b4a1a;border-radius:10px;padding:10px;color:#ffcf5a;font-size:13px;margin:6px 0">⚠ ${esc(a.text)}</p>`).join("");
-  const provHtml = `<h3 style="color:${GOLD};margin:18px 0 6px">Key links · last 7 days</h3>
-<p style="color:#999;font-size:12px;margin:0 0 8px">“Key page opens” = people who opened your key page and were sent to Linkvertise. “Keys” = people who finished and got a key. Type what Linkvertise says you earned in the last 7 days to see money per key.</p>
+  const alertsHtml = (await pAlerts).map((a) => `<p class="alert">⚠ ${esc(a.text)}</p>`).join("");
+  const provHtml = `<h3>Key links · last 7 days</h3>
+<p style="color:var(--sub);font-size:12px;margin:0 0 8px">“Key page opens” = people who opened your key page and were sent to Linkvertise. “Keys” = people who finished and got a key. Type what Linkvertise says you earned in the last 7 days to see money per key.</p>
 <form method="GET" action="/stats" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px"><input type="hidden" name="pass" value="${esc(pass)}">
-<label style="font-size:13px;color:#bbb">Linkvertise $ <input name="lv" value="${isFinite(earned.lv) ? earned.lv : ""}" inputmode="decimal" style="width:80px;padding:6px;border-radius:6px;border:1px solid #3a3a4a;background:#15151f;color:#eee"></label>
-${prov.wk.opens > 0 ? `<label style="font-size:13px;color:#bbb">Work.ink $ <input name="wk" value="${isFinite(earned.wk) ? earned.wk : ""}" inputmode="decimal" style="width:80px;padding:6px;border-radius:6px;border:1px solid #3a3a4a;background:#15151f;color:#eee"></label>` : ""}
-<button style="padding:7px 12px;border:0;border-radius:8px;background:${GOLD};font-weight:700">Work it out</button></form>
-<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Site</th><th>Key page opens</th><th>Keys</th><th>Finished</th><th>Earned</th><th>$ per key</th><th>$ per 1000 opens</th></tr>${provRows}</table></div>
-<p style="color:#777;font-size:12px">Counting started with server v29, so the first week is partial.</p>`;
+<label style="font-size:13px;color:var(--sub)">Linkvertise $ <input name="lv" value="${isFinite(earned.lv) ? earned.lv : ""}" inputmode="decimal" style="width:80px;padding:6px;border-radius:6px;border:1px solid var(--sep);background:var(--card);color:var(--text)"></label>
+${prov.wk.opens > 0 ? `<label style="font-size:13px;color:var(--sub)">Work.ink $ <input name="wk" value="${isFinite(earned.wk) ? earned.wk : ""}" inputmode="decimal" style="width:80px;padding:6px;border-radius:6px;border:1px solid var(--sep);background:var(--card);color:var(--text)"></label>` : ""}
+<button class="sm">Work it out</button></form>
+<div style="overflow-x:auto"><table><tr><th>Site</th><th>Key page opens</th><th>Keys</th><th>Finished</th><th>Earned</th><th>$ per key</th><th>$ per 1000 opens</th></tr>${provRows}</table></div>
+<p style="color:var(--sub);font-size:12px">Counting started with server v29, so the first week is partial.</p>`;
   // v31: returning players
-  const users: { id: string; v: KeyUser }[] = [];
-  for await (const e of kv.list<KeyUser>({ prefix: ["keyuser"] })) {
-    if (e.value && typeof e.value.n === "number") users.push({ id: String(e.key[1]), v: e.value });
-  }
+  const users = [...(await pUsers)];
   const atLeast = (n: number) => users.filter((u) => u.v.n >= n).length;
   const totalUsers = users.length;
   const back = atLeast(2);
@@ -931,19 +977,19 @@ ${prov.wk.opens > 0 ? `<label style="font-size:13px;color:#bbb">Work.ink $ <inpu
     const h = (now - t) / 3600000;
     return h < 1 ? "just now" : h < 24 ? Math.round(h) + "h ago" : Math.round(h / 24) + "d ago";
   };
-  const dayRows = (await Promise.all(days.map(async (d) => {
-    const nw = (await kv.get<number>(["keyfirst", d])).value || 0;
-    const ag = (await kv.get<number>(["keyagain", d])).value || 0;
+  const nb = await pNewBack;
+  const dayRows = days.map((d, i) => {
+    const nw = nb[i * 2], ag = nb[i * 2 + 1];
     const share = nw + ag ? Math.round((ag / (nw + ag)) * 100) + "%" : "—";
     return `<tr><td>${d}</td><td>${nw}</td><td>${ag}</td><td>${share}</td></tr>`;
-  }))).join("");
+  }).join("");
   const loyal = users.sort((a, b) => b.v.n - a.v.n || b.v.last - a.v.last).slice(0, 15).map((u) =>
     `<tr><td>${esc(u.id)}</td><td>${u.v.n}</td><td>${ago(u.v.first)}</td><td>${ago(u.v.last)}</td></tr>`
-  ).join("") || `<tr><td colspan="4" style="color:#777">nobody yet</td></tr>`;
+  ).join("") || `<tr><td colspan="4" style="color:var(--sub)">nobody yet</td></tr>`;
   const card = (label: string, value: string, sub: string) =>
-    `<div style="flex:1;min-width:120px;background:#15151f;border:1px solid #2a2a3a;border-radius:12px;padding:10px 12px"><div style="color:#999;font-size:12px">${label}</div><div style="font-size:22px;font-weight:700;color:${GOLD}">${value}</div><div style="color:#777;font-size:12px">${sub}</div></div>`;
-  const returnHtml = `<h3 style="color:${GOLD};margin:18px 0 6px">Returning players</h3>
-<p style="color:#999;font-size:12px;margin:0 0 8px">Counts Roblox accounts that actually used a key (owner and premium keys not counted). Counting started with server v31.</p>
+    `<div style="flex:1;min-width:120px;background:var(--card);border:0;border-radius:12px;padding:10px 12px"><div style="color:var(--sub);font-size:12px">${label}</div><div style="font-size:22px;font-weight:700;color:var(--accent)">${value}</div><div style="color:var(--sub);font-size:12px">${sub}</div></div>`;
+  const returnHtml = `<h3>Returning players</h3>
+<p style="color:var(--sub);font-size:12px;margin:0 0 8px">Counts Roblox accounts that actually used a key (owner and premium keys not counted). Counting started with server v31.</p>
 <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
 ${card("People with a key", String(totalUsers), "all time")}
 ${card("Came back (2+ keys)", String(back), pct(back) + " of everyone")}
@@ -951,30 +997,26 @@ ${card("3+ keys", String(atLeast(3)), pct(atLeast(3)))}
 ${card("5+ keys", String(atLeast(5)), pct(atLeast(5)))}
 ${card("10+ keys", String(atLeast(10)), pct(atLeast(10)))}
 </div>
-<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Day</th><th>New people</th><th>Returning people</th><th>Returning share</th></tr>${dayRows}</table></div>
-<h3 style="color:${GOLD};font-size:15px">Most loyal players</h3>
-<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Roblox user ID</th><th>Keys used</th><th>First key</th><th>Latest key</th></tr>${loyal}</table></div>`;
-  const tableCss = `border-collapse:collapse;font-size:13px;width:100%`;
-  const cell = `border:1px solid #2a2a3a;padding:7px 9px;text-align:left`;
-  return new Response(
-    `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="refresh" content="60">
-<body style="background:${BG};color:#eee;font-family:system-ui,sans-serif;padding:20px 14px;max-width:900px;margin:0 auto">
-<style>td,th{${cell}}th{color:${GOLD}}</style>
-<h2 style="color:${GOLD};margin-bottom:4px">Script usage</h2>
-<p style="color:#999;font-size:12px;margin-top:0">refreshes every minute · your own runs are excluded</p>
+<div style="overflow-x:auto"><table><tr><th>Day</th><th>New people</th><th>Returning people</th><th>Returning share</th></tr>${dayRows}</table></div>
+<h3>Most loyal players</h3>
+<div style="overflow-x:auto"><table><tr><th>Roblox user ID</th><th>Keys used</th><th>First key</th><th>Latest key</th></tr>${loyal}</table></div>`;
+  const tableCss = ``;
+  const page = shell("Usage", `<h2 style="margin-bottom:4px">Script usage</h2>
+<p style="color:var(--sub);font-size:12px;margin-top:0">refreshes every minute · your own runs are excluded</p>
 ${alertsHtml}
-<p style="font-size:16px">Active last hour: <b style="color:${GOLD}">${activeHour}</b> &nbsp;·&nbsp; last 24h: <b style="color:${GOLD}">${activeDay}</b></p>
+<p style="font-size:16px">Active last hour: <b style="color:var(--accent)">${activeHour}</b> &nbsp;·&nbsp; last 24h: <b style="color:var(--accent)">${activeDay}</b></p>
 ${provHtml}
 ${returnHtml}
-${await securityHtml(days, url)}
-<h3 style="color:${GOLD};font-size:15px">Unique users per day</h3>
+${await pSec}
+<h3>Unique users per day</h3>
 <div style="overflow-x:auto"><table style="${tableCss}"><tr><th>Day</th>${head || "<th>—</th>"}</tr>${body7}</table></div>
-<h3 style="color:${GOLD};font-size:15px">Who ran what, most recent first</h3>
-<div style="overflow-x:auto"><table style="${tableCss}"><tr><th>Game</th><th>Roblox user ID</th><th>When</th></tr>${recentRows}</table></div>
-</body>`,
-    { headers: { "content-type": "text/html; charset=utf-8" } },
-  );
+<h3>Who ran what, most recent first</h3>
+<div style="overflow-x:auto"><table style="${tableCss}"><tr><th>Game</th><th>Roblox user ID</th><th>When</th></tr>${recentRows}</table></div>`,
+    true, `<meta http-equiv="refresh" content="60">`);
+  const htmlText = await page.text();
+  statsPageCache.set(cacheKey, { at: Date.now(), html: htmlText });
+  if (statsPageCache.size > 20) statsPageCache.delete(statsPageCache.keys().next().value as string);
+  return new Response(htmlText, { headers: page.headers });
 }
 
 // v32: "Key protection" section of the usage page
@@ -986,46 +1028,49 @@ async function securityHtml(days: string[], url: URL) {
     const when = new Date(Number(e.key[1])).toISOString().slice(5, 16).replace("T", " ");
     const dev = /iPhone|iPad/.test(v.ua) ? "iPhone" : /Android/.test(v.ua) ? "Android" : /Windows/.test(v.ua) ? "Windows" : /Mac OS/.test(v.ua) ? "Mac" : v.ua ? "other" : "none";
     const app = /Discord/i.test(v.ua) ? " (Discord)" : /musical_ly|TikTok|BytedanceWebview/i.test(v.ua) ? " (TikTok)" : "";
-    recent.push(`<tr><td>${when}</td><td>${esc(v.result)}</td><td>${v.started ? "yes" : "<b style=\"color:#ff8a8a\">no</b>"}</td><td>${v.secs >= 0 ? v.secs + "s" : "—"}</td><td>${esc(v.ref || "none")}</td><td>${dev}${app}</td></tr>`);
+    recent.push(`<tr><td>${when}</td><td>${esc(v.result)}</td><td>${v.started ? "yes" : "<b style=\"color:var(--red)\">no</b>"}</td><td>${v.secs >= 0 ? v.secs + "s" : "—"}</td><td>${esc(v.ref || "none")}</td><td>${dev}${app}</td></tr>`);
   }
   const pass = esc(url.searchParams.get("pass") || "");
   const settingsHtml = `<form method="GET" action="/stats" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0">
 <input type="hidden" name="pass" value="${pass}">
-<label>Bypass protection <select name="secmode" style="padding:6px;border-radius:8px;background:#15151f;color:#eee;border:1px solid #3a3a4a">
+<label>Bypass protection <select name="secmode" style="padding:6px;border-radius:8px;background:var(--card);color:var(--text);border:1px solid var(--sep)">
 <option value="watch"${sc.mode === "watch" ? " selected" : ""}>Watch (only record)</option>
 <option value="block"${sc.mode === "block" ? " selected" : ""}>Block</option></select></label>
-<label>Minimum seconds <input name="secmin" type="number" min="0" max="300" value="${sc.min}" style="width:70px;padding:6px;border-radius:8px;background:#15151f;color:#eee;border:1px solid #3a3a4a"></label>
-<button style="padding:7px 12px;border:0;border-radius:8px;background:${GOLD};font-weight:700">Save</button></form>
-<p style="color:#999;font-size:12px;margin:0 0 8px">Now: <b style="color:${GOLD}">${sc.mode === "block" ? "Block" : "Watch"}</b>${sc.min ? `, at least ${sc.min}s` : ", no minimum time"}. "Started on key page" = they tapped Get key on your page in the same browser. Bypass sites usually show "no", or a very short time.</p>
-<h3 style="color:${GOLD};font-size:15px">Recent key claims</h3>
-<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>When (UTC)</th><th>Result</th><th>Started on key page</th><th>Time taken</th><th>Came from</th><th>Device</th></tr>${recent.join("") || `<tr><td colspan="6" style="color:#777">no claims since v33</td></tr>`}</table></div>`;
+<label>Minimum seconds <input name="secmin" type="number" min="0" max="300" value="${sc.min}" style="width:70px;padding:6px;border-radius:8px;background:var(--card);color:var(--text);border:1px solid var(--sep)"></label>
+<button class="sm">Save</button></form>
+<p style="color:var(--sub);font-size:12px;margin:0 0 8px">Now: <b style="color:var(--accent)">${sc.mode === "block" ? "Block" : "Watch"}</b>${sc.min ? `, at least ${sc.min}s` : ", no minimum time"}. "Started on key page" = they tapped Get key on your page in the same browser. Bypass sites usually show "no", or a very short time.</p>
+<h3>Recent key claims</h3>
+<div style="overflow-x:auto"><table><tr><th>When (UTC)</th><th>Result</th><th>Started on key page</th><th>Time taken</th><th>Came from</th><th>Device</th></tr>${recent.join("") || `<tr><td colspan="6" style="color:var(--sub)">no claims since v33</td></tr>`}</table></div>`;
   const kinds: [string, string][] = [["claimed", "Keys given out"], ["used", "Keys used in game"],
     ["notverified", "Link not verified"], ["reused", "Link used twice"], ["nohash", "Claim page opened directly"],
     ["limited", "Hit the hourly limit"], ["leak", "Leaked copies blocked"], ["go", "Get key taps"],
     ["nostart", "Not started on key page"], ["fast", "Faster than minimum"], ["bypassblocked", "Bypasses blocked"]];
   const rows: string[] = [];
   const tot: Record<string, number> = {};
-  for (const d of days) {
+  const leakGames: Record<string, number> = {};
+  const [nums] = await Promise.all([
+    getNums(days.flatMap((d) => kinds.map(([k]) => ["sec", d, k] as Deno.KvKey))),
+    Promise.all(days.map(async (d) => {
+      for await (const e of kv.list<number>({ prefix: ["leakgame", d] })) {
+        const g = String(e.key[2]); leakGames[g] = (leakGames[g] || 0) + (e.value || 0);
+      }
+    })),
+  ]);
+  days.forEach((d, di) => {
     const cells: string[] = [];
-    for (const [k] of kinds) {
-      const v = (await kv.get<number>(["sec", d, k])).value || 0;
+    kinds.forEach(([k], ki) => {
+      const v = nums[di * kinds.length + ki];
       tot[k] = (tot[k] || 0) + v;
       cells.push(`<td>${v}</td>`);
-    }
+    });
     rows.push(`<tr><td>${d}</td>${cells.join("")}</tr>`);
-  }
-  const leakGames: Record<string, number> = {};
-  for (const d of days) {
-    for await (const e of kv.list<number>({ prefix: ["leakgame", d] })) {
-      const g = String(e.key[2]); leakGames[g] = (leakGames[g] || 0) + (e.value || 0);
-    }
-  }
+  });
   const leakList = Object.entries(leakGames).sort((a, b) => b[1] - a[1])
     .map(([g, n]) => `${esc(g)}: ${n}`).join(" · ") || "none";
   const unused = tot.claimed ? Math.max(0, Math.round((1 - (tot.used || 0) / tot.claimed) * 100)) + "%" : "—";
-  return `<h3 style="color:${GOLD};margin:18px 0 6px">Key protection</h3>
-<p style="color:#999;font-size:12px;margin:0 0 8px">Last 7 days. Counting started with server v32. Keys given out but never used: <b style="color:${GOLD}">${unused}</b> (a big number here can mean someone is farming keys). Leaked copies blocked by game: ${leakList}.</p>
-<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Day</th>${kinds.map(([, l]) => `<th>${l}</th>`).join("")}</tr>${rows.join("")}</table></div>
+  return `<h3>Key protection</h3>
+<p style="color:var(--sub);font-size:12px;margin:0 0 8px">Last 7 days. Counting started with server v32. Keys given out but never used: <b style="color:var(--accent)">${unused}</b> (a big number here can mean someone is farming keys). Leaked copies blocked by game: ${leakList}.</p>
+<div style="overflow-x:auto"><table><tr><th>Day</th>${kinds.map(([, l]) => `<th>${l}</th>`).join("")}</tr>${rows.join("")}</table></div>
 ${settingsHtml}`;
 }
 
@@ -1118,17 +1163,17 @@ async function makeKeyPage(url: URL) {
   if (!ADMIN_TOKEN || !safeEq(pass, ADMIN_TOKEN)) return html("Not found", "");
   if (url.searchParams.get("go") !== "1") {
     return html("Make a key",
-      `<p style="color:#bbb">Makes a key that lasts ${GIFT_HOURS} hours on one device.</p>
+      `<p style="color:var(--sub)">Makes a key that lasts ${GIFT_HOURS} hours on one device.</p>
 <form method="GET" action="/makekey"><input type="hidden" name="pass" value="${pass.replace(/"/g, "&quot;")}"><input type="hidden" name="go" value="1">
-<button style="padding:14px 26px;border:0;border-radius:12px;background:${GOLD};font-weight:700;font-size:16px">Make key</button></form>`);
+<button style="width:100%">Make key</button></form>`);
   }
   const key = randomKey();
   await kv.set(["key", key], { made: Date.now(), id: null, hours: GIFT_HOURS }, { expireIn: GIFT_HOURS * 3600 * 1000 });
   return html("Key made",
-    `<div id="k" style="font-size:22px;letter-spacing:1px;background:#1c1c28;padding:16px 20px;border-radius:12px;display:inline-block">${key}</div>
-<p><button onclick="navigator.clipboard.writeText(document.getElementById('k').innerText);this.innerText='Copied'" style="padding:12px 22px;border:0;border-radius:10px;background:${GOLD};font-weight:700;font-size:15px">Copy key</button></p>
-<p style="color:#999">Lasts ${GIFT_HOURS} hours from now, locks to the first device that uses it.</p>
-<p><a href="/makekey?pass=${encodeURIComponent(pass)}" style="color:${GOLD}">Make another</a></p>`);
+    `<div id="k" class="keybig">${key}</div>
+<p><button onclick="navigator.clipboard.writeText(document.getElementById('k').innerText);this.innerText='Copied'" style="width:100%">Copy key</button></p>
+<p style="color:var(--sub)">Lasts ${GIFT_HOURS} hours from now, locks to the first device that uses it.</p>
+<p><a href="/makekey?pass=${encodeURIComponent(pass)}" style="color:var(--accent)">Make another</a></p>`);
 }
 
 // ── private page: lifetime PREMIUM keys (one Roblox account each, never expire) ──
@@ -1144,13 +1189,13 @@ async function premiumPage(url: URL) {
     const key = randomKey("PREMIUM-");
     await kv.set(["key", key], { made: Date.now(), id: null, lifetime: true, note });
     await kv.set(["premium", key], { made: Date.now(), note });
-    made = `<div id="k" style="font-size:20px;letter-spacing:1px;background:#1c1c28;padding:16px 20px;border-radius:12px;display:inline-block;word-break:break-all">${key}</div>
-<p><button onclick="navigator.clipboard.writeText(document.getElementById('k').innerText);this.innerText='Copied'" style="padding:12px 22px;border:0;border-radius:10px;background:${GOLD};font-weight:700;font-size:15px">Copy key</button></p>
-<p style="color:#999">Lasts forever. Locks to the first Roblox account that uses it.</p><hr style="border-color:#333">`;
+    made = `<div id="k" class="keybig">${key}</div>
+<p><button onclick="navigator.clipboard.writeText(document.getElementById('k').innerText);this.innerText='Copied'" style="width:100%">Copy key</button></p>
+<p style="color:var(--sub)">Lasts forever. Locks to the first Roblox account that uses it.</p><hr>`;
   } else if (act === "remove") {
     const key = (url.searchParams.get("key") || "").toUpperCase();
     if (key.startsWith("PREMIUM-")) { await kv.delete(["key", key]); await kv.delete(["premium", key]); }
-    made = `<p style="color:#f88">Removed ${esc(key)}. It no longer works.</p>`;
+    made = `<p style="color:var(--red)">Removed ${esc(key)}. It no longer works.</p>`;
   }
   let rows = "";
   for await (const e of kv.list<{ made: number; note?: string }>({ prefix: ["premium"] })) {
@@ -1158,15 +1203,15 @@ async function premiumPage(url: URL) {
     const live = (await kv.get<{ id: string | null }>(["key", key])).value;
     const who = live?.id ? `account ${esc(live.id)}` : "not used yet";
     rows += `<tr><td style="padding:6px 8px;font-family:monospace;font-size:12px">${esc(key)}</td><td style="padding:6px 8px">${esc(e.value.note || "")}</td>
-<td style="padding:6px 8px;color:#999">${who}</td>
-<td style="padding:6px 8px"><a style="color:#f88" href="/premium?pass=${p}&act=remove&key=${encodeURIComponent(key)}" onclick="return confirm('Remove this key? It will stop working.')">remove</a></td></tr>`;
+<td style="padding:6px 8px;color:var(--sub)">${who}</td>
+<td style="padding:6px 8px"><a style="color:var(--red)" href="/premium?pass=${p}&act=remove&key=${encodeURIComponent(key)}" onclick="return confirm('Remove this key? It will stop working.')">remove</a></td></tr>`;
   }
   return html("Premium keys", `${made}
 <form method="GET" action="/premium"><input type="hidden" name="pass" value="${esc(pass)}"><input type="hidden" name="act" value="make">
-<p><input name="note" maxlength="60" placeholder="Who is it for? (optional)" style="padding:12px;border-radius:10px;border:1px solid #444;background:#15151f;color:#eee;width:100%;max-width:320px;box-sizing:border-box"></p>
-<button style="padding:14px 26px;border:0;border-radius:12px;background:${GOLD};font-weight:700;font-size:16px">Make lifetime key</button></form>
-<h3 style="margin-top:28px">Your premium keys</h3>
-${rows ? `<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px">${rows}</table></div>` : `<p style="color:#999">None yet.</p>`}`);
+<p><input name="note" maxlength="60" placeholder="Who is it for? (optional)" ></p>
+<button style="width:100%">Make lifetime key</button></form>
+<h3>Your premium keys</h3>
+${rows ? `<div style="overflow-x:auto"><table>${rows}</table></div>` : `<p style="color:var(--sub)">None yet.</p>`}`);
 }
 
 // ── admin: upload, test copy, versions, games ─────────────────────────
@@ -1306,28 +1351,53 @@ async function dropTest(slot: string) {
 }
 
 // ── pages ─────────────────────────────────────────────────────────────
-function shell(title: string, body: string, wide = false) {
-  return new Response(
-    `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${esc(title)}</title>
-<style>
-body{background:${BG};color:#eee;font-family:system-ui,sans-serif;margin:0;padding:22px 14px}
-.w{max-width:${wide ? 900 : 640}px;margin:0 auto}
-h2{color:${GOLD};margin:0 0 12px}h3{color:${GOLD};font-size:15px;margin:22px 0 8px}
-a{color:${GOLD}}
-.card{background:#171724;border:1px solid #2a2a3a;border-radius:12px;padding:12px 14px;margin:10px 0}
-.muted{color:#999;font-size:13px}.ok{color:#7ddc8a}.warn{color:#ffcf5a}.bad{color:#ff8a8a}
-input,select,textarea{width:100%;box-sizing:border-box;padding:10px;margin:6px 0 12px;border-radius:8px;border:1px solid #3a3a4a;background:#15151f;color:#eee;font:inherit}
+// v35: the shared look for every private page, matching the key page
+const ADMIN_CSS = `
+:root{--bg:#f2f2f7;--card:#fff;--card2:#f2f2f7;--text:#000;--sub:rgba(60,60,67,.6);--sep:rgba(60,60,67,.18);--fill:rgba(120,120,128,.12);
+--blue:#007aff;--accent:#7a45ec;--green:#248a3d;--orange:#b25000;--red:#d70015;--warnbg:#fff4e5}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--card2:#2c2c2e;--text:#fff;--sub:rgba(235,235,245,.6);--sep:rgba(84,84,88,.6);
+--fill:rgba(120,120,128,.24);--blue:#0a84ff;--accent:#b58cff;--green:#30d158;--orange:#ff9f0a;--red:#ff453a;--warnbg:#2b1f0a}}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--text);font:16px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",system-ui,sans-serif;
+-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%;margin:0;padding:calc(22px + env(safe-area-inset-top)) 16px calc(40px + env(safe-area-inset-bottom))}
+.w{margin:0 auto}
+.logo{display:block;width:40px;height:auto;margin-bottom:8px;filter:drop-shadow(0 4px 10px rgba(91,33,182,.3))}
+h2{font-size:30px;line-height:1.15;font-weight:700;letter-spacing:-.02em;margin:0 0 14px}
+h3{font-size:13px;font-weight:500;color:var(--sub);text-transform:uppercase;letter-spacing:.02em;margin:26px 4px 8px}
+a{color:var(--blue)}
+p{line-height:1.45}
+.card{background:var(--card);border-radius:14px;padding:14px 16px;margin:10px 0;border:0}
+.muted{color:var(--sub);font-size:13px}.ok{color:var(--green)}.warn{color:var(--orange)}.bad{color:var(--red)}
+input,select,textarea{width:100%;padding:11px 12px;margin:6px 0 12px;border-radius:10px;border:1px solid var(--sep);background:var(--card);color:var(--text);font:inherit;-webkit-appearance:none;appearance:none}
+select{background-image:linear-gradient(45deg,transparent 50%,var(--sub) 50%),linear-gradient(135deg,var(--sub) 50%,transparent 50%);background-position:calc(100% - 16px) 50%,calc(100% - 11px) 50%;background-size:5px 5px;background-repeat:no-repeat;padding-right:30px}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--blue);outline-offset:-1px}
+input[type=checkbox],input[type=radio]{width:auto;-webkit-appearance:auto;appearance:auto;margin:0 6px 0 0}
 input.inl{width:auto;margin:0 6px 0 0}
-textarea{font-family:monospace;font-size:13px}
-button,.btn{display:inline-block;padding:10px 16px;border:0;border-radius:10px;background:${GOLD};color:#10101a;font-weight:700;font-size:14px;cursor:pointer;text-decoration:none}
-button.sm{padding:6px 11px;font-size:13px;border-radius:8px}
-.btn2{background:#2a2a3a;color:#eee}.danger{background:#6b2a2a;color:#fff}
+textarea{font:13px/1.4 ui-monospace,"SF Mono",Menlo,monospace}
+button,.btn{display:inline-block;padding:11px 18px;border:0;border-radius:12px;background:var(--blue);color:#fff;font:600 15px -apple-system,system-ui,sans-serif;cursor:pointer;text-decoration:none;text-align:center}
+button:active,.btn:active{opacity:.7}
+button.sm,.btn.sm{padding:7px 13px;font-size:14px;border-radius:9px}
+.btn2{background:var(--fill);color:var(--blue)}.danger{background:var(--red);color:#fff}
 .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
 form.inline{display:inline}
-code{background:#1c1c28;padding:1px 5px;border-radius:5px;word-break:break-all}
-pre{background:#12121b;border:1px solid #2a2a3a;border-radius:8px;padding:10px;white-space:pre-wrap;word-break:break-all;font-size:12px}
-</style><body><div class="w">${body}</div></body>`,
+code{background:var(--fill);padding:1px 5px;border-radius:5px;word-break:break-all;font:13px ui-monospace,"SF Mono",Menlo,monospace}
+pre{background:var(--card2);border-radius:10px;padding:12px;white-space:pre-wrap;word-break:break-all;font:12px/1.45 ui-monospace,"SF Mono",Menlo,monospace}
+table{border-collapse:separate;border-spacing:0;font-size:14px;width:100%;background:var(--card);border-radius:12px;overflow:hidden}
+td,th{padding:9px 11px;text-align:left;border:0;border-bottom:.5px solid var(--sep);vertical-align:top}
+tr:last-child td{border-bottom:0}
+td:first-child{white-space:nowrap}
+th{color:var(--sub);font-weight:500;font-size:12px;text-transform:uppercase;letter-spacing:.02em;background:var(--card)}
+hr{border:0;border-top:.5px solid var(--sep);margin:18px 0}
+b.num{color:var(--accent)}
+.alert{background:var(--warnbg);color:var(--orange);border-radius:12px;padding:12px 14px;margin:10px 0}
+.keybig{font:600 20px/1.3 ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.04em;background:var(--card);border-radius:14px;padding:18px 16px;word-break:break-all;-webkit-user-select:all;user-select:all;text-align:center}
+.center{max-width:460px;margin:0 auto;text-align:left}
+`;
+function shell(title: string, body: string, wide = false, extraHead = "") {
+  return new Response(
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark"><title>${esc(title)}</title>${extraHead}
+<style>${ADMIN_CSS}.w{max-width:${wide ? 900 : 640}px}</style></head><body><div class="w">${LOGO_SVG}${body}</div></body></html>`,
     { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } },
   );
 }
@@ -1474,14 +1544,32 @@ async function versionsPage(pass: string, flash = "", bad = false) {
   const games = await allGames();
   const slots = new Set<string>(["loader", "script"]);
   for (const g of games) slots.add("script_" + g.id);
-  for await (const e of kv.list({ prefix: ["meta"] })) slots.add(String(e.key[1]));
-  for await (const e of kv.list({ prefix: ["tmeta"] })) slots.add(String(e.key[1]));
+  const metas = new Map<string, Meta>(), tmetas = new Map<string, Meta>();
+  const logP = (async () => {
+    const out: { action: string; slot: string; info: string; at: number }[] = [];
+    for await (const e of kv.list<{ action: string; slot: string; info: string; at: number }>({ prefix: ["audit"] }, { reverse: true, limit: 12 })) out.push(e.value);
+    return out;
+  })();
+  await Promise.all([
+    (async () => { for await (const e of kv.list<Meta>({ prefix: ["meta"] })) { slots.add(String(e.key[1])); metas.set(String(e.key[1]), e.value); } })(),
+    (async () => { for await (const e of kv.list<Meta>({ prefix: ["tmeta"] })) { slots.add(String(e.key[1])); tmetas.set(String(e.key[1]), e.value); } })(),
+  ]);
   const order = (s: string) => (s === "loader" ? "0" : s === "script_ui" ? "1" : "2" + s);
+  const sorted = [...slots].sort((a, b) => order(a).localeCompare(order(b)));
+  // v36: every slot's part count and older versions, all at once
+  const [counts, hists] = await Promise.all([
+    getNums(sorted.map((sl) => [sl, "count"])),
+    Promise.all(sorted.map(async (sl) => {
+      const h: HistMeta[] = [];
+      for await (const e of kv.list<HistMeta>({ prefix: ["hist", sl] })) h.push(e.value);
+      return h;
+    })),
+  ]);
   const cards: string[] = [];
-  for (const slot of [...slots].sort((a, b) => order(a).localeCompare(order(b)))) {
-    const live = await readMeta(slot);
-    const test = await readMeta(slot, true);
-    const count = (await kv.get<number>([slot, "count"])).value || 0;
+  for (const [si, slot] of sorted.entries()) {
+    const live = metas.get(slot) || null;
+    const test = tmetas.get(slot) || null;
+    const count = counts[si];
     if (!live && !test && !count) continue;
     const id = slotGameId(slot);
     const g = games.find((x) => x.id === id);
@@ -1495,8 +1583,7 @@ async function versionsPage(pass: string, flash = "", bad = false) {
     const testLine = test
       ? `<br><b class="warn">TEST</b> ${test.v ? "v" + esc(test.v) : "no version"} · ${kb(test.size)} · <code>${esc(test.hash)}</code> · ${rel(test.at)}
 <span class="row" style="display:inline-flex;margin-left:6px">${postBtn("/admin", pass, "Make live", { act: "promote", slot }, "sm", "Make this the version everyone gets?")}${postBtn("/admin", pass, "Delete test", { act: "deltest", slot }, "btn2 sm", "Delete the test copy?")}</span>` : "";
-    const hist: HistMeta[] = [];
-    for await (const e of kv.list<HistMeta>({ prefix: ["hist", slot] })) hist.push(e.value);
+    const hist = hists[si];
     hist.sort((a, b) => b.h - a.h);
     const histLine = hist.length
       ? `<div class="muted" style="margin-top:8px">Older:</div>` + hist.map((h) =>
@@ -1504,10 +1591,7 @@ async function versionsPage(pass: string, flash = "", bad = false) {
       : "";
     cards.push(`<div class="card"><b>${esc(title)}</b> <span class="muted">${esc(slot)}</span><br>${liveLine}${testLine}${warn.length ? `<br><span class="warn">⚠ ${warn.map(esc).join(" · ")}</span>` : ""}${histLine}</div>`);
   }
-  const log: string[] = [];
-  for await (const e of kv.list<{ action: string; slot: string; info: string; at: number }>({ prefix: ["audit"] }, { reverse: true, limit: 12 })) {
-    log.push(`<div class="muted">${rel(e.value.at)} · ${esc(e.value.action)} · ${esc(e.value.slot)} · ${esc(e.value.info)}</div>`);
-  }
+  const log = (await logP).map((v) => `<div class="muted">${rel(v.at)} · ${esc(v.action)} · ${esc(v.slot)} · ${esc(v.info)}</div>`);
   return shell("Versions", `<h2>Versions</h2>${navBar(pass)}${flash ? `<p class="${bad ? "bad" : "ok"}">${esc(flash)}</p>` : ""}
 <p class="muted">What players get right now, what is waiting as a test copy, and the last ${HISTORY_KEEP} older ones. The fingerprint is the same 8 characters the release check prints for the file, so you can see the paste was exact.</p>
 ${cards.join("") || `<p class="muted">Nothing uploaded yet.</p>`}
@@ -1525,17 +1609,22 @@ function linkSheet(g: Game, origin: string) {
 }
 
 async function gamesPage(url: URL, pass: string, editId = "", flash = "", bad = false) {
-  const games = await allGames();
-  const hub = await hubLink();
-  const hubWk = await hubLinkWk();
+  // v36: everything this page needs, read at the same time
+  const [games, hub, hubWk, newsE, alertsList] = await Promise.all([
+    allGames(), hubLink(), hubLinkWk(), kv.get<{ id: number; msg: string }>(["news"]), brokenAlerts(),
+  ]);
   const hubDest = `${url.origin}/claim?game=all`;
-  const news = (await kv.get<{ id: number; msg: string }>(["news"])).value;
+  const news = newsE.value;
+  const [metaList, countList] = await Promise.all([
+    Promise.all(games.map((g) => readMeta("script_" + g.id))),
+    getNums(games.map((g) => ["script_" + g.id, "count"])),
+  ]);
   const newsBox = `<div class="card"><b>Message in every menu</b>
 <p class="muted">Shows once in every player's menu (a small note at the bottom of the screen). New games added in the last 7 days are announced automatically. Empty and save to remove.</p>
 <form method="POST" action="/games">${hidden("pass", pass)}${hidden("act", "savenews")}
 <textarea name="msg" rows="2" maxlength="160" placeholder="e.g. Perfect Driveway got faster! Join the Discord for new games.">${esc(news?.msg || "")}</textarea>
 <div class="row"><button>Save message</button></div></form></div>`;
-  const alertsHtml = alertBox(await brokenAlerts());
+  const alertsHtml = alertBox(alertsList);
   const hubBox = `<div class="card"><b>One key link for every game</b>
 <p class="muted">${hub ? `<span class="ok">✓ On.</span> Every game's key page (and the loader) sends people to this one link. The per-game key links below are ignored.` : `Off: each game uses its own key link. Paste one Linkvertise link here to use it for every game.`}</p>
 <form method="POST" action="/games">${hidden("pass", pass)}${hidden("act", "savehub")}
@@ -1547,9 +1636,9 @@ async function gamesPage(url: URL, pass: string, editId = "", flash = "", bad = 
 <div class="muted">Description</div><pre>Get your free 24-hour key for every coobscripts script. One key works in every game we support.</pre>
 <p class="muted">Key page to share everywhere: <code>${esc(url.origin)}/getkey</code> (the old per-game ones still work and show the same thing). Empty the box and save to go back to one link per game.</p></div>`;
   const rows: string[] = [];
-  for (const g of games) {
-    const meta = await readMeta("script_" + g.id);
-    const hasScript = meta ? true : ((await kv.get<number>(["script_" + g.id, "count"])).value || 0) > 0;
+  for (const [gi, g] of games.entries()) {
+    const meta = metaList[gi];
+    const hasScript = meta ? true : countList[gi] > 0;
     const ticks = [
       g.free ? `<span class="muted">keyless</span>` : hub ? `<span class="ok">✓ key link (shared)</span>` : g.link ? `<span class="ok">✓ key link</span>` : `<span class="warn">✗ key link</span>`,
       (g.rules || "").trim() ? `<span class="ok">✓ detection</span>` : (g.free || g.id === "medieval" ? "" : `<span class="warn">✗ detection</span>`),
@@ -1784,4 +1873,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v34
+// @coob-end v36
