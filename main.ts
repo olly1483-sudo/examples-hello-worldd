@@ -1,4 +1,6 @@
-// coobscripts key server v37 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v38 — "the base" (Deno Deploy + Deno KV)
+// v38: a read-only errors link (/errors.txt?token=…) to give to Claude. It only shows errors; it can't change
+//      anything. The link is on the Errors page, with a button to make a new one (the old one stops working).
 // v37: error reports and key timer. Loader v19 sends script errors to /report; they're grouped on the new Errors
 //      page (same error = one card, with how many times, how many people, versions and executors). /keyinfo tells
 //      the shared menu (v8) how long the player's key has left, for the timer under the script's title.
@@ -48,7 +50,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v37";
+const VERSION = "v38";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -1839,7 +1841,7 @@ async function reportIn(url: URL, ip: string) {
   try { await bump(["errday", dayStamp(), g]); } catch { /* best-effort */ }
   return text("ok");
 }
-async function errorsPage(pass: string, flash = "") {
+async function errorsPage(pass: string, flash = "", origin = "https://examples-hello-worldd.olly1483.deno.net") {
   const list: { sig: string; e: ErrSig }[] = [];
   for await (const it of kv.list<ErrSig>({ prefix: ["errsig"] })) if (it.value) list.push({ sig: String(it.key[1]), e: it.value });
   list.sort((a, b) => (a.e.seen === b.e.seen ? 0 : a.e.seen ? 1 : -1) || b.e.last - a.e.last);
@@ -1854,6 +1856,10 @@ async function errorsPage(pass: string, flash = "") {
   }).join("");
   return shell("Errors", `<h2>Errors</h2>${navBar(pass)}${flash ? `<p class="ok">${esc(flash)}</p>` : ""}
 <p class="muted">Errors from your scripts, sent automatically by the loader (v19+). The same error in the same game and version is one card. ${list.length} kinds of error, ${fresh} new. Kept for 30 days after the last time it happened.</p>
+<div class="card"><b>Read-only link for Claude</b>
+<p class="muted">Shows the errors as text. It can't change, upload or delete anything. Paste it into the chat with Claude.</p>
+<pre>${esc(origin)}/errors.txt?token=${esc(await errToken())}</pre>
+${postBtn("/errors", pass, "Make a new link", { act: "newtoken" }, "btn2 sm", "Make a new link? The old one stops working.")}</div>
 ${cards || `<p class="muted">No errors reported. 🎉</p>`}
 ${list.length ? `<div class="row" style="margin-top:12px">${fresh ? postBtn("/errors", pass, "Mark all seen", { act: "seenall" }, "btn2 sm") : ""}${postBtn("/errors", pass, "Delete all", { act: "delall" }, "danger sm", "Delete every error report?")}</div>` : ""}`);
 }
@@ -1870,6 +1876,9 @@ async function errorsPost(req: Request) {
       if (act === "del") await kv.delete(key);
       else await kv.set(key, { ...cur, seen: true }, { expireIn: 30 * 86400 * 1000 });
     }
+  } else if (act === "newtoken") {
+    await errToken(true);
+    return errorsPage(pass, "New link made. The old one no longer works.");
   } else if (act === "seenall" || act === "delall") {
     for await (const it of kv.list<ErrSig>({ prefix: ["errsig"] })) {
       if (act === "delall") await kv.delete(it.key);
@@ -1877,6 +1886,40 @@ async function errorsPost(req: Request) {
     }
   }
   return errorsPage(pass);
+}
+
+// ── v38: read-only errors link ──
+async function errToken(renew = false) {
+  let t = renew ? null : (await kv.get<string>(["errtoken"])).value;
+  if (!t) {
+    t = crypto.randomUUID().replace(/-/g, "").slice(0, 24);
+    await kv.set(["errtoken"], t);
+  }
+  return t;
+}
+async function errorsText(url: URL) {
+  const given = (url.searchParams.get("token") || "").trim();
+  const real = (await kv.get<string>(["errtoken"])).value;
+  if (!real || !given || !safeEq(given, real)) {
+    await sleep(400);
+    return new Response("Not found", { status: 404, headers: { "content-type": "text/plain; charset=utf-8" } });
+  }
+  await allGames();
+  const list: ErrSig[] = [];
+  for await (const it of kv.list<ErrSig>({ prefix: ["errsig"] })) if (it.value) list.push(it.value);
+  list.sort((a, b) => b.last - a.last);
+  const iso = (t: number) => new Date(t).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  const lines = [`coobscripts errors · server ${VERSION} · ${iso(Date.now())}`,
+    `${list.length} kinds of error, ${list.filter((e) => !e.seen).length} not marked seen. Newest first.`, ""];
+  list.slice(0, 200).forEach((e, i) => {
+    const ex = Object.entries(e.ex).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(", ");
+    lines.push(`#${i + 1} ${gameName(e.g)} (${e.g}) v${e.v || "?"}${e.seen ? " [seen]" : " [NEW]"}`,
+      `  times: ${e.n} · people: ${e.ids.length} · first: ${iso(e.first)} · last: ${iso(e.last)}`,
+      `  executors: ${ex || "unknown"}`,
+      `  error: ${e.m}`, "");
+  });
+  if (!list.length) lines.push("No errors reported.");
+  return new Response(lines.join("\n"), { headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex" } });
 }
 
 // ── v37: how long a key has left, for the timer in the shared menu ──
@@ -1933,6 +1976,7 @@ async function route(req: Request, ip = ""): Promise<Response> {
     }
     case "/report": return reportIn(url, ip || (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "?");
     case "/keyinfo": return keyInfo(url);
+    case "/errors.txt": return errorsText(url);
     case "/errors": {
       if (req.method === "POST") return errorsPost(req);
       const pass = url.searchParams.get("pass") || "";
@@ -1966,4 +2010,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v37
+// @coob-end v38
