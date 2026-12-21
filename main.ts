@@ -1,4 +1,8 @@
-// coobscripts key server v32 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v33 — "the base" (Deno Deploy + Deno KV)
+// v33: stops bypass websites. The Get key button now goes through /go, which marks the browser and the time before
+//      opening Linkvertise. /claim then sees whether the person really started on your key page and how long the link
+//      took. Watch mode only records this (usage page, "Recent key claims"); Block mode refuses claims that didn't
+//      start on the key page or finished faster than the minimum seconds. Switch modes on the usage page.
 // v32: key protection. Every game script is served with a small check on top that asks /check whether this key
 //      belongs to this Roblox account, so a leaked copy (someone posting the script code itself) stops working for
 //      everyone else. /claim gives at most CLAIM_LIMIT keys per connection per hour. The usage page has a
@@ -33,7 +37,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v32";
+const VERSION = "v33";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -210,14 +214,31 @@ async function trackRun(game: string, id: string, owner: boolean) {
   await kv.set(["last", slot, id], { t: Date.now(), owner }, { expireIn: 7 * 86400 * 1000 });
 }
 
-async function claim(url: URL, ip: string) {
+async function claim(req: Request, url: URL, ip: string) {
   const hash = url.searchParams.get("hash");
+  // v33: did this browser start on the key page, and how long did the link take?
+  const sid = cookieOf(req, "coob_s").replace(/[^a-f0-9]/g, "").slice(0, 40);
+  const sess = sid ? (await kv.get<{ t: number; game: string }>(["sess", sid])).value : null;
+  const secs = sess ? Math.round((Date.now() - sess.t) / 1000) : -1;
+  let ref = "";
+  try { ref = new URL(req.headers.get("referer") || "").hostname; } catch { /* no referer */ }
+  const ua = (req.headers.get("user-agent") || "").slice(0, 160);
+  const cfgS = await secCfg();
+  const logClaim = async (result: string) => {
+    try {
+      await kv.set(["claimlog", Date.now(), crypto.randomUUID().slice(0, 6)],
+        { result, started: !!sess, secs, ref, ua, ip: ip ? ip.replace(/[0-9a-f]+$/i, "x") : "" },
+        { expireIn: 3 * 86400 * 1000 });
+    } catch { /* best-effort */ }
+  };
   if (!hash) {
     await secBump("nohash");
+    await logClaim("no hash");
     return msg("Finish the link first", "Open the key link and complete every step, then you'll land back here with your key.");
   }
   if ((await kv.get(["hash", hash])).value) {
     await secBump("reused");
+    await logClaim("reused");
     return msg("Link already used", "That link was already redeemed. Start again from the key link to get a fresh key.");
   }
   // v32: a limit per connection per hour, checked before the link is used up so a real person can come back later
@@ -226,18 +247,37 @@ async function claim(url: URL, ip: string) {
   const used = (await kv.get<number>(ipKey)).value || 0;
   if (ip && used >= CLAIM_LIMIT) {
     await secBump("limited");
+    await logClaim("limit");
     return msg("Too many keys", "You've got a lot of keys in the last hour. Use the key you already have, or try again in a bit.");
+  }
+  // v33: block mode refuses links that didn't start on the key page, or finished too fast to be real
+  if (!sess) {
+    await secBump(cfgS.mode === "block" ? "bypassblocked" : "nostart");
+    if (cfgS.mode === "block") {
+      await logClaim("blocked: not started on key page");
+      return msg("Start from the key page",
+        `Keys only come from the coobscripts key page. Open <a style="color:${GOLD}" href="/getkey">the key page</a>, tap <b>Get key</b> and finish the steps in the same browser.<br><br><span style="color:#777;font-size:12px">If you did, you probably switched browser partway (for example from Discord to Safari). Open the key page in Safari or Chrome and do it all there.</span>`);
+    }
+  } else if (cfgS.min > 0 && secs < cfgS.min) {
+    await secBump(cfgS.mode === "block" ? "bypassblocked" : "fast");
+    if (cfgS.mode === "block") {
+      await logClaim("blocked: too fast");
+      return msg("Too fast", `That link finished too quickly. Open <a style="color:${GOLD}" href="/getkey">the key page</a> and go through every step.`);
+    }
   }
   const isWorkInk = url.searchParams.get("src") === "wk";
   const v = isWorkInk ? await verifyWorkInk(hash) : await verifyHash(hash);
   if (!v.ok) {
     await secBump("notverified");
+    await logClaim("not verified");
     return msg("Link not verified",
       `Go back and finish every step of the key link.<br><br><span style="color:#777;font-size:12px">status ${v.status} · ${v.body || "empty"}</span>`);
   }
   await kv.set(["hash", hash], true, { expireIn: 3600 * 1000 });
   await kv.set(ipKey, used + 1, { expireIn: 2 * 3600 * 1000 });
   await secBump("claimed");
+  if (sid) { try { await kv.delete(["sess", sid]); } catch { /* fine */ } }
+  await logClaim("key given");
   const key = randomKey();
   await kv.set(["key", key], { made: Date.now(), id: null }, { expireIn: KEY_HOURS * 3600 * 1000 });
   const game = (url.searchParams.get("game") || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -618,6 +658,37 @@ async function bump(key: Deno.KvKey) {
 async function secBump(kind: string) {
   try { await bump(["sec", dayStamp(), kind]); } catch { /* counting is best-effort */ }
 }
+// v33: bypass protection settings, changed on the usage page. mode "watch" = only record, "block" = refuse.
+type SecCfg = { mode: "watch" | "block"; min: number };
+async function secCfg(): Promise<SecCfg> {
+  const v = (await kv.get<SecCfg>(["seccfg"])).value;
+  return { mode: v?.mode === "block" ? "block" : "watch", min: Math.max(0, Math.min(300, Number(v?.min) || 0)) };
+}
+function cookieOf(req: Request, name: string) {
+  for (const part of (req.headers.get("cookie") || "").split(";")) {
+    const [k, ...v] = part.trim().split("=");
+    if (k === name) return v.join("=");
+  }
+  return "";
+}
+// /go: the key page's Get key button. Remembers this browser and the time, then opens the key link.
+async function go(url: URL) {
+  const game = (url.searchParams.get("game") || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 30);
+  const prov = url.searchParams.get("p") === "wk" ? "wk" : "lv";
+  const hub = await hubLink();
+  let link = "";
+  if (prov === "wk" && hub) link = await hubLinkWk();
+  if (!link) link = hub || (game ? (await getGame(game))?.link || "" : "");
+  if (!/^https:\/\//.test(link)) return Response.redirect(new URL("/getkey" + (game ? "?game=" + game : ""), url).toString(), 302);
+  const sid = crypto.randomUUID().replace(/-/g, "");
+  await kv.set(["sess", sid], { t: Date.now(), game }, { expireIn: 3 * 3600 * 1000 });
+  await secBump("go");
+  return new Response(null, { status: 302, headers: {
+    location: link,
+    "set-cookie": `coob_s=${sid}; Max-Age=10800; Path=/; SameSite=Lax; Secure; HttpOnly`,
+    "cache-control": "no-store",
+  } });
+}
 
 async function allGames(): Promise<Game[]> {
   if (gamesCache && Date.now() - gamesCache.at < 30000) return gamesCache.list;
@@ -734,6 +805,13 @@ async function statsPage(url: URL) {
     return html("Usage", `${wrong}<form method="GET" action="/stats" style="max-width:320px;margin:0 auto;text-align:left">
 <label style="color:#bbb">Password<input type="password" name="pass" required autofocus style="width:100%;box-sizing:border-box;padding:10px;margin:6px 0 12px;border-radius:8px;border:1px solid #3a3a4a;background:#15151f;color:#eee;font:inherit"></label>
 <button style="padding:10px 16px;border:0;border-radius:10px;background:${GOLD};font-weight:700">Open</button></form>`);
+  }
+  // v33: saving the bypass settings, then back to the plain page so the auto-refresh doesn't save them again
+  if (url.searchParams.has("secmode")) {
+    const mode = url.searchParams.get("secmode") === "block" ? "block" : "watch";
+    const min = Math.max(0, Math.min(300, parseInt(url.searchParams.get("secmin") || "0") || 0));
+    await kv.set(["seccfg"], { mode, min });
+    return new Response(null, { status: 303, headers: { location: "/stats?pass=" + encodeURIComponent(url.searchParams.get("pass") || "") } });
   }
   await allGames();
   const days: string[] = [];
@@ -855,7 +933,7 @@ ${alertsHtml}
 <p style="font-size:16px">Active last hour: <b style="color:${GOLD}">${activeHour}</b> &nbsp;·&nbsp; last 24h: <b style="color:${GOLD}">${activeDay}</b></p>
 ${provHtml}
 ${returnHtml}
-${await securityHtml(days)}
+${await securityHtml(days, url)}
 <h3 style="color:${GOLD};font-size:15px">Unique users per day</h3>
 <div style="overflow-x:auto"><table style="${tableCss}"><tr><th>Day</th>${head || "<th>—</th>"}</tr>${body7}</table></div>
 <h3 style="color:${GOLD};font-size:15px">Who ran what, most recent first</h3>
@@ -866,10 +944,31 @@ ${await securityHtml(days)}
 }
 
 // v32: "Key protection" section of the usage page
-async function securityHtml(days: string[]) {
+async function securityHtml(days: string[], url: URL) {
+  const sc = await secCfg();
+  const recent: string[] = [];
+  for await (const e of kv.list<{ result: string; started: boolean; secs: number; ref: string; ua: string }>({ prefix: ["claimlog"] }, { reverse: true, limit: 40 })) {
+    const v = e.value;
+    const when = new Date(Number(e.key[1])).toISOString().slice(5, 16).replace("T", " ");
+    const dev = /iPhone|iPad/.test(v.ua) ? "iPhone" : /Android/.test(v.ua) ? "Android" : /Windows/.test(v.ua) ? "Windows" : /Mac OS/.test(v.ua) ? "Mac" : v.ua ? "other" : "none";
+    const app = /Discord/i.test(v.ua) ? " (Discord)" : /musical_ly|TikTok|BytedanceWebview/i.test(v.ua) ? " (TikTok)" : "";
+    recent.push(`<tr><td>${when}</td><td>${esc(v.result)}</td><td>${v.started ? "yes" : "<b style=\"color:#ff8a8a\">no</b>"}</td><td>${v.secs >= 0 ? v.secs + "s" : "—"}</td><td>${esc(v.ref || "none")}</td><td>${dev}${app}</td></tr>`);
+  }
+  const pass = esc(url.searchParams.get("pass") || "");
+  const settingsHtml = `<form method="GET" action="/stats" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0">
+<input type="hidden" name="pass" value="${pass}">
+<label>Bypass protection <select name="secmode" style="padding:6px;border-radius:8px;background:#15151f;color:#eee;border:1px solid #3a3a4a">
+<option value="watch"${sc.mode === "watch" ? " selected" : ""}>Watch (only record)</option>
+<option value="block"${sc.mode === "block" ? " selected" : ""}>Block</option></select></label>
+<label>Minimum seconds <input name="secmin" type="number" min="0" max="300" value="${sc.min}" style="width:70px;padding:6px;border-radius:8px;background:#15151f;color:#eee;border:1px solid #3a3a4a"></label>
+<button style="padding:7px 12px;border:0;border-radius:8px;background:${GOLD};font-weight:700">Save</button></form>
+<p style="color:#999;font-size:12px;margin:0 0 8px">Now: <b style="color:${GOLD}">${sc.mode === "block" ? "Block" : "Watch"}</b>${sc.min ? `, at least ${sc.min}s` : ", no minimum time"}. "Started on key page" = they tapped Get key on your page in the same browser. Bypass sites usually show "no", or a very short time.</p>
+<h3 style="color:${GOLD};font-size:15px">Recent key claims</h3>
+<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>When (UTC)</th><th>Result</th><th>Started on key page</th><th>Time taken</th><th>Came from</th><th>Device</th></tr>${recent.join("") || `<tr><td colspan="6" style="color:#777">no claims since v33</td></tr>`}</table></div>`;
   const kinds: [string, string][] = [["claimed", "Keys given out"], ["used", "Keys used in game"],
     ["notverified", "Link not verified"], ["reused", "Link used twice"], ["nohash", "Claim page opened directly"],
-    ["limited", "Hit the hourly limit"], ["leak", "Leaked copies blocked"]];
+    ["limited", "Hit the hourly limit"], ["leak", "Leaked copies blocked"], ["go", "Get key taps"],
+    ["nostart", "Not started on key page"], ["fast", "Faster than minimum"], ["bypassblocked", "Bypasses blocked"]];
   const rows: string[] = [];
   const tot: Record<string, number> = {};
   for (const d of days) {
@@ -892,7 +991,8 @@ async function securityHtml(days: string[]) {
   const unused = tot.claimed ? Math.max(0, Math.round((1 - (tot.used || 0) / tot.claimed) * 100)) + "%" : "—";
   return `<h3 style="color:${GOLD};margin:18px 0 6px">Key protection</h3>
 <p style="color:#999;font-size:12px;margin:0 0 8px">Last 7 days. Counting started with server v32. Keys given out but never used: <b style="color:${GOLD}">${unused}</b> (a big number here can mean someone is farming keys). Leaked copies blocked by game: ${leakList}.</p>
-<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Day</th>${kinds.map(([, l]) => `<th>${l}</th>`).join("")}</tr>${rows.join("")}</table></div>`;
+<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Day</th>${kinds.map(([, l]) => `<th>${l}</th>`).join("")}</tr>${rows.join("")}</table></div>
+${settingsHtml}`;
 }
 
 // ── key page (a normal page with a button, not a redirect — for ScriptBlox) ──
@@ -966,7 +1066,8 @@ ${step(6, "When it says <b>content is ready for you!</b>, tap <b>Open here</b>."
 ${step(7, "Your key appears (it starts with <span class=\"key\">COOB-</span>). Tap <b>Copy key</b>, paste it into the script menu and tap <b>Run</b>.")}
 </div>
 <p class="foot">Stuck, or sent back to the start? Open this page in Safari or Chrome instead of inside Discord, then try again.</p>`;
-  const bar = `<div class="bar"><div class="in"><a class="go" href="${esc(link)}">Get key</a><div class="cap">Opens Linkvertise · one key works in every game for 24 hours</div></div></div>`;
+  const goHref = `/go?p=${prov}${game ? "&game=" + game : ""}`;
+  const bar = `<div class="bar"><div class="in"><a class="go" href="${esc(goHref)}">Get key</a><div class="cap">Opens Linkvertise · one key works in every game for 24 hours</div></div></div>`;
   return appleShell("Get your key — " + esc(titleName), body, bar);
 }
 
@@ -1581,7 +1682,8 @@ async function feedbackPost(req: Request) {
 async function route(req: Request, ip = ""): Promise<Response> {
   const url = new URL(req.url);
   switch (url.pathname) {
-    case "/claim": return claim(url, ip || (req.headers.get("x-forwarded-for") || "").split(",")[0].trim());
+    case "/go": return go(url);
+    case "/claim": return claim(req, url, ip || (req.headers.get("x-forwarded-for") || "").split(",")[0].trim());
     case "/check": return check(url);
     case "/getkey": return getKeyPage(url);
     case "/script": return script(url);
@@ -1642,4 +1744,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v32
+// @coob-end v33
