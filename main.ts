@@ -1,4 +1,6 @@
-// coobscripts key server v41 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v42 — "the base" (Deno Deploy + Deno KV)
+// v42: ready for the move to Cloudflare. The new server can copy everything from here (needs your admin password), and
+//      once you switch over, this address passes everyone on to it. If the new server doesn't answer, this one still does.
 // v41: the read-only link for Claude also covers versions, usage, feedback and games (/peek.txt). Look only: nothing can
 //      be changed through it, and it never shows keys, passwords, players' IDs or contact details.
 //      Counting is exact even when lots of people start at once.
@@ -60,7 +62,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v41";
+const VERSION = "v42";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -2183,10 +2185,75 @@ async function route(req: Request, ip = ""): Promise<Response> {
   }
 }
 
+// ── v42: the move ──
+let movedCache: { at: number; to: string } | null = null;
+async function movedTo() {
+  if (!movedCache || Date.now() - movedCache.at > 20000) movedCache = { at: Date.now(), to: (await kv.get<string>(["movedto"])).value || "" };
+  return movedCache.to;
+}
+async function adminHeader(req: Request) {
+  let h = ""; try { h = decodeURIComponent(req.headers.get("x-coob-admin") || ""); } catch { /* not ours */ }
+  return h !== "" && await adminOk(h);
+}
+async function exportPart(req: Request, url: URL) {
+  if (!(await adminHeader(req))) return new Response("Not found", { status: 404 });
+  const since = url.searchParams.get("since") || "";
+  const it = kv.list({ prefix: [] }, { cursor: url.searchParams.get("cursor") || undefined, batchSize: 100 });
+  const items: { k: Deno.KvKey; v: unknown }[] = [];
+  let size = 0, seen = 0, max = "", done = false;
+  while (size < 1200000 && seen < 3000) {
+    const n = await it.next();
+    if (n.done) { done = true; break; }
+    const e = n.value; seen++;
+    if (e.versionstamp > max) max = e.versionstamp;
+    if (since && e.versionstamp <= since) continue;
+    items.push({ k: e.key, v: e.value });
+    size += JSON.stringify(e.value).length + 60;
+  }
+  return new Response(JSON.stringify({ items, seen, max, done, cursor: done ? "" : it.cursor }), { headers: { "content-type": "application/json", "cache-control": "no-store" } });
+}
+async function setMoved(req: Request, url: URL) {
+  let to = "", ok = false;
+  if (req.method === "POST") {
+    if (req.headers.has("x-coob-admin")) { ok = await adminHeader(req); to = url.searchParams.get("to") || ""; }
+    else { const f = await req.formData(); ok = await adminOk(String(f.get("pass") || "")); to = String(f.get("to") || "").trim(); }
+    if (!ok) return text("Wrong password.");
+    to = to.replace(/\/+$/, "");
+    if (to && (!/^https:\/\/[a-z0-9.-]+$/.test(to) || to === url.origin)) return text("That address doesn't look right.");
+    if (to) await kv.set(["movedto"], to); else await kv.delete(["movedto"]);
+    movedCache = { at: Date.now(), to };
+    return text(to ? "ok, sending everyone to " + to : "ok, this server is doing everything itself again");
+  }
+  return shell("Moved", `<h2>Where this address sends people</h2><p class="muted">Now: <b>${esc((await movedTo()) || "nowhere, it does everything itself")}</b></p>
+<form method="POST" action="/moved"><label>Password<input type="password" name="pass" required></label><label>New address (empty = don't send people anywhere)<input name="to"></label><button style="width:100%">Save</button></form>`);
+}
+const PASS_ON = /^\/(script|loader|free|check|games\.json|news\.json|ver|report|keyinfo|errors\.txt|peek\.txt|health|feedback\/send|(dso|mtl|ftw)\/(push|pull))$/;
+async function passOn(req: Request, url: URL, to: string, ip: string): Promise<Response | null> {
+  // pages in a browser simply go to the new address; what scripts ask for is fetched and handed back
+  if (!PASS_ON.test(url.pathname)) return new Response(null, { status: 302, headers: { location: to + url.pathname + url.search, "cache-control": "no-store" } });
+  const h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("coob-forward|" + ADMIN_TOKEN));
+  const headers: Record<string, string> = { "x-coob-fwd": [...new Uint8Array(h)].map((x) => x.toString(16).padStart(2, "0")).join(""), "x-coob-ip": ip };
+  const ct = req.headers.get("content-type"); if (ct) headers["content-type"] = ct;
+  const body = req.method === "POST" ? await req.clone().arrayBuffer() : undefined;
+  try {
+    const r = await fetch(to + url.pathname + url.search, { method: req.method, headers, body, signal: AbortSignal.timeout(12000) });
+    if (r.status >= 500 || r.status === 429) { await r.body?.cancel(); return null; }
+    return new Response(await r.arrayBuffer(), { status: r.status, headers: { "content-type": r.headers.get("content-type") || "text/plain; charset=utf-8", "cache-control": r.headers.get("cache-control") || "no-store" } });
+  } catch { return null; }                    // new server not answering: this one steps in
+}
+
 Deno.serve(async (req, info) => {
   try {
     let ip = "";
     try { ip = (info?.remoteAddr as Deno.NetAddr | undefined)?.hostname || ""; } catch { /* not available */ }
+    const url = new URL(req.url);
+    if (url.pathname === "/export") return await exportPart(req, url);
+    if (url.pathname === "/moved") return await setMoved(req, url);
+    const to = await movedTo();
+    if (to) {
+      const r = await passOn(req, url, to, ip || (req.headers.get("x-forwarded-for") || "").split(",")[0].trim());
+      if (r) return r;
+    }
     return await route(req, ip);
   } catch (e) {
     console.error(e);
@@ -2194,4 +2261,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v41
+// @coob-end v42
