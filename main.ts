@@ -1,4 +1,8 @@
-// coobscripts key server v31 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v32 — "the base" (Deno Deploy + Deno KV)
+// v32: key protection. Every game script is served with a small check on top that asks /check whether this key
+//      belongs to this Roblox account, so a leaked copy (someone posting the script code itself) stops working for
+//      everyone else. /claim gives at most CLAIM_LIMIT keys per connection per hour. The usage page has a
+//      "Key protection" section: keys claimed vs used, links not verified or reused, limit hits, leaked copies blocked.
 // v31: returning players: every Roblox account that uses a key is counted, so the usage page shows how many
 //      people came back for a 2nd, 3rd, 5th, 10th key, new vs returning per day, and your most loyal players.
 // v30: the key page (getkey) has a clean Apple-style look: light + dark mode, grouped steps, sticky Get key button.
@@ -19,6 +23,7 @@
 //   * owner keys can run the test copy by adding &ch=test to the script link
 //   * saving and loading a script is all-or-nothing, so nobody gets half an old and half a new script
 const KEY_HOURS = 24;
+const CLAIM_LIMIT = 6;        // keys one connection can claim per hour (phones on the same network can share one)
 const LV_TOKEN = (Deno.env.get("LV_TOKEN") || "").trim();
 const ADMIN_TOKEN = (Deno.env.get("ADMIN_TOKEN") || "").trim();
 const OWNER_KEYS = (Deno.env.get("OWNER_KEYS") || "")
@@ -28,7 +33,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v31";
+const VERSION = "v32";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -205,21 +210,34 @@ async function trackRun(game: string, id: string, owner: boolean) {
   await kv.set(["last", slot, id], { t: Date.now(), owner }, { expireIn: 7 * 86400 * 1000 });
 }
 
-async function claim(url: URL) {
+async function claim(url: URL, ip: string) {
   const hash = url.searchParams.get("hash");
   if (!hash) {
+    await secBump("nohash");
     return msg("Finish the link first", "Open the key link and complete every step, then you'll land back here with your key.");
   }
   if ((await kv.get(["hash", hash])).value) {
+    await secBump("reused");
     return msg("Link already used", "That link was already redeemed. Start again from the key link to get a fresh key.");
+  }
+  // v32: a limit per connection per hour, checked before the link is used up so a real person can come back later
+  const hour = new Date().toISOString().slice(0, 13);
+  const ipKey = ["claimip", hour, (ip || "?").slice(0, 64)];
+  const used = (await kv.get<number>(ipKey)).value || 0;
+  if (ip && used >= CLAIM_LIMIT) {
+    await secBump("limited");
+    return msg("Too many keys", "You've got a lot of keys in the last hour. Use the key you already have, or try again in a bit.");
   }
   const isWorkInk = url.searchParams.get("src") === "wk";
   const v = isWorkInk ? await verifyWorkInk(hash) : await verifyHash(hash);
   if (!v.ok) {
+    await secBump("notverified");
     return msg("Link not verified",
       `Go back and finish every step of the key link.<br><br><span style="color:#777;font-size:12px">status ${v.status} · ${v.body || "empty"}</span>`);
   }
   await kv.set(["hash", hash], true, { expireIn: 3600 * 1000 });
+  await kv.set(ipKey, used + 1, { expireIn: 2 * 3600 * 1000 });
+  await secBump("claimed");
   const key = randomKey();
   await kv.set(["key", key], { made: Date.now(), id: null }, { expireIn: KEY_HOURS * 3600 * 1000 });
   const game = (url.searchParams.get("game") || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -255,7 +273,7 @@ async function script(url: URL) {
     if (!data.id) { data.id = id; await kv.set(["key", key], data); }
     await trackRun(game, id, false);
     const s = await loadChunked(slot);
-    return text(s || `ERR:no script uploaded for ${game || "this game"} yet`);
+    return text(s ? guard(s, key, game) : `ERR:no script uploaded for ${game || "this game"} yet`);
   }
 
   const life = (data.hours || KEY_HOURS) * 3600 * 1000;
@@ -270,11 +288,44 @@ async function script(url: URL) {
     const left = Math.max(60000, data.made + life - Date.now());
     await kv.set(["key", key], data, { expireIn: left });
     try { await countKeyUser(id); } catch { /* counting is best-effort */ }
+    try { await secBump("used"); } catch { /* best-effort */ }
   }
 
   await trackRun(game, id, false);
   const s = await loadChunked(slot);
-  return text(s || `ERR:no script uploaded for ${game || "this game"} yet`);
+  return text(s ? guard(s, key, game) : `ERR:no script uploaded for ${game || "this game"} yet`);
+}
+
+// v32: the check put on top of every game script. The key is written into the copy that is sent, so if someone
+// posts that copy, it only works for the account the key is locked to. If the server can't be reached the script
+// still runs (a server hiccup should never stop real players).
+function guard(src: string, key: string, game: string) {
+  const host = "https://examples-hello-worldd.olly1483.deno.net";
+  const head = `do local __k, __g = ${JSON.stringify(key)}, ${JSON.stringify(game)}
+local __ok, __r = pcall(function() return game:HttpGet("${host}/check?key=" .. __k .. "&game=" .. __g .. "&id=" .. tostring(game:GetService("Players").LocalPlayer.UserId)) end)
+if __ok and type(__r) == "string" and __r:sub(1, 2) == "NO" then
+pcall(function() game:GetService("StarterGui"):SetCore("SendNotification", { Title = "coobscripts", Text = "This copy isn't linked to your key. Get the real one free at ${host}/getkey", Duration = 12 }) end)
+warn("[coobscripts] this copy isn't linked to your key: get the real one free at ${host}/getkey")
+return end end
+`;
+  return head + src;
+}
+
+// /check: is this key real, still valid, and locked to this Roblox account? Answers OK or NO.
+async function check(url: URL) {
+  const key = (url.searchParams.get("key") || "").trim().toUpperCase();
+  const id = (url.searchParams.get("id") || "").trim();
+  if (!key || !id) return text("NO");
+  if (OWNER_KEYS.includes(key)) return text("OK");
+  const data = (await kv.get<{ made: number; id: string | null; hours?: number; lifetime?: boolean }>(["key", key])).value;
+  let ok = !!data && data.id === id;
+  if (ok && data && !data.lifetime && Date.now() - data.made > (data.hours || KEY_HOURS) * 3600 * 1000) ok = false;
+  if (!ok) {
+    await secBump("leak");
+    const game = (url.searchParams.get("game") || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 30);
+    try { await bump(["leakgame", dayStamp(), game || "?"]); } catch { /* best-effort */ }
+  }
+  return text(ok ? "OK" : "NO");
 }
 
 // keyless scripts: anyone can run these, no key needed. Only slots listed here.
@@ -563,6 +614,10 @@ async function bump(key: Deno.KvKey) {
   const c = (await kv.get<number>(key)).value || 0;
   await kv.set(key, c + 1, { expireIn: 40 * 86400 * 1000 });
 }
+// v32: key protection counters, one per kind per day
+async function secBump(kind: string) {
+  try { await bump(["sec", dayStamp(), kind]); } catch { /* counting is best-effort */ }
+}
 
 async function allGames(): Promise<Game[]> {
   if (gamesCache && Date.now() - gamesCache.at < 30000) return gamesCache.list;
@@ -800,6 +855,7 @@ ${alertsHtml}
 <p style="font-size:16px">Active last hour: <b style="color:${GOLD}">${activeHour}</b> &nbsp;·&nbsp; last 24h: <b style="color:${GOLD}">${activeDay}</b></p>
 ${provHtml}
 ${returnHtml}
+${await securityHtml(days)}
 <h3 style="color:${GOLD};font-size:15px">Unique users per day</h3>
 <div style="overflow-x:auto"><table style="${tableCss}"><tr><th>Day</th>${head || "<th>—</th>"}</tr>${body7}</table></div>
 <h3 style="color:${GOLD};font-size:15px">Who ran what, most recent first</h3>
@@ -807,6 +863,36 @@ ${returnHtml}
 </body>`,
     { headers: { "content-type": "text/html; charset=utf-8" } },
   );
+}
+
+// v32: "Key protection" section of the usage page
+async function securityHtml(days: string[]) {
+  const kinds: [string, string][] = [["claimed", "Keys given out"], ["used", "Keys used in game"],
+    ["notverified", "Link not verified"], ["reused", "Link used twice"], ["nohash", "Claim page opened directly"],
+    ["limited", "Hit the hourly limit"], ["leak", "Leaked copies blocked"]];
+  const rows: string[] = [];
+  const tot: Record<string, number> = {};
+  for (const d of days) {
+    const cells: string[] = [];
+    for (const [k] of kinds) {
+      const v = (await kv.get<number>(["sec", d, k])).value || 0;
+      tot[k] = (tot[k] || 0) + v;
+      cells.push(`<td>${v}</td>`);
+    }
+    rows.push(`<tr><td>${d}</td>${cells.join("")}</tr>`);
+  }
+  const leakGames: Record<string, number> = {};
+  for (const d of days) {
+    for await (const e of kv.list<number>({ prefix: ["leakgame", d] })) {
+      const g = String(e.key[2]); leakGames[g] = (leakGames[g] || 0) + (e.value || 0);
+    }
+  }
+  const leakList = Object.entries(leakGames).sort((a, b) => b[1] - a[1])
+    .map(([g, n]) => `${esc(g)}: ${n}`).join(" · ") || "none";
+  const unused = tot.claimed ? Math.max(0, Math.round((1 - (tot.used || 0) / tot.claimed) * 100)) + "%" : "—";
+  return `<h3 style="color:${GOLD};margin:18px 0 6px">Key protection</h3>
+<p style="color:#999;font-size:12px;margin:0 0 8px">Last 7 days. Counting started with server v32. Keys given out but never used: <b style="color:${GOLD}">${unused}</b> (a big number here can mean someone is farming keys). Leaked copies blocked by game: ${leakList}.</p>
+<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:13px;width:100%"><tr><th>Day</th>${kinds.map(([, l]) => `<th>${l}</th>`).join("")}</tr>${rows.join("")}</table></div>`;
 }
 
 // ── key page (a normal page with a button, not a redirect — for ScriptBlox) ──
@@ -1495,7 +1581,8 @@ async function feedbackPost(req: Request) {
 async function route(req: Request, ip = ""): Promise<Response> {
   const url = new URL(req.url);
   switch (url.pathname) {
-    case "/claim": return claim(url);
+    case "/claim": return claim(url, ip || (req.headers.get("x-forwarded-for") || "").split(",")[0].trim());
+    case "/check": return check(url);
     case "/getkey": return getKeyPage(url);
     case "/script": return script(url);
     case "/loader": return loader(url);
@@ -1555,4 +1642,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v31
+// @coob-end v32
