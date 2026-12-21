@@ -1,4 +1,6 @@
-// coobscripts key server v33 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v34 — "the base" (Deno Deploy + Deno KV)
+// v34: every page a player can see (your key, and every "link not verified / too fast / start from the key page" message)
+//      uses the same clean Apple-style look as the key page, with the purple C logo, light + dark mode and a bottom button.
 // v33: stops bypass websites. The Get key button now goes through /go, which marks the browser and the time before
 //      opening Linkvertise. /claim then sees whether the person really started on your key page and how long the link
 //      took. Watch mode only records this (usage page, "Recent key claims"); Block mode refuses claims that didn't
@@ -37,7 +39,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v33";
+const VERSION = "v34";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -88,15 +90,47 @@ function html(title: string, inner: string) {
   );
 }
 
+// v34: the purple faceted C, shared by every player page
+const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="136 118 684 786" class="logo" aria-label="coobscripts"><g stroke="#0b0814" stroke-width="4" stroke-linejoin="round"><polygon points="320,178 578,132 548,301" fill="#7a45ec"/><polygon points="578,132 548,301 674,373" fill="#9b6bff"/><polygon points="578,132 806,264 674,373" fill="#c7a8ff"/><polygon points="320,178 548,301 405,327" fill="#5a2bc4"/><polygon points="320,178 405,327 150,380" fill="#432098"/><polygon points="150,380 405,327 310,438" fill="#6a38d8"/><polygon points="150,380 310,438 150,643" fill="#8d5cf5"/><polygon points="310,438 310,585 150,643" fill="#b58cff"/><polygon points="150,643 310,585 318,845" fill="#9166f2"/><polygon points="310,585 405,697 318,845" fill="#6c3bd6"/><polygon points="318,845 405,697 578,890" fill="#4d27ac"/><polygon points="405,697 548,722 578,890" fill="#37197f"/><polygon points="548,722 806,760 578,890" fill="#5b2fc5"/><polygon points="548,722 674,650 806,760" fill="#7e4cee"/></g></svg>`;
+
+// v34: the page with your key, in the key page's look
 function keyPage(key: string) {
-  return html("Your key",
-    `<div id="k" style="font-size:22px;letter-spacing:1px;background:#1c1c28;padding:16px 20px;border-radius:12px;display:inline-block">${key}</div>
-<p><button onclick="navigator.clipboard.writeText(document.getElementById('k').innerText);this.innerText='Copied'" style="padding:12px 22px;border:0;border-radius:10px;background:${GOLD};font-weight:700;font-size:15px">Copy key</button></p>
-<p style="color:#999">Valid for ${KEY_HOURS} hours on one device. Works in every supported game.</p>`);
+  const k = esc(key);
+  const step = (n: number, t: string) => `<div class="row"><span class="n">${n}</span><div class="t">${t}</div></div>`;
+  const body = `${LOGO_SVG}<h1>Your key</h1><p class="lead">coobscripts</p>
+<div class="chips"><span class="chip"><i>✓</i>Every game</span><span class="chip"><i>✓</i>${KEY_HOURS} hours</span><span class="chip"><i>✓</i>One Roblox account</span></div>
+<div class="sh">Your key</div>
+<div class="card"><div class="keybox" id="k">${k}</div></div>
+<p class="foot">Tap the key to select it if copying doesn't work.</p>
+<div class="sh" style="margin-top:26px">What to do now</div>
+<div class="card">
+${step(1, "Tap <b>Copy key</b> at the bottom of the screen.")}
+${step(2, "Go back to Roblox and paste it into the key box of the coobscripts menu.")}
+${step(3, "Tap <b>Run</b>. The key is saved, so you won't need it again until it runs out.")}
+</div>`;
+  const bar = `<div class="bar"><div class="in"><button class="go" id="c" type="button">Copy key</button><div class="cap">Works in every coobscripts game for ${KEY_HOURS} hours</div></div></div>
+<script>
+(function(){
+  var b=document.getElementById("c"), k=document.getElementById("k");
+  function done(){ b.textContent="Copied ✓"; b.classList.add("ok"); setTimeout(function(){ b.textContent="Copy key"; b.classList.remove("ok"); },2000); }
+  function pick(){ var r=document.createRange(); r.selectNodeContents(k); var s=window.getSelection(); s.removeAllRanges(); s.addRange(r); }
+  b.addEventListener("click", function(){
+    var t=k.textContent.trim();
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(t).then(done, function(){ pick(); try{ document.execCommand("copy"); done(); }catch(e){} });
+    else { pick(); try{ document.execCommand("copy"); done(); }catch(e){} }
+  });
+  k.addEventListener("click", pick);
+})();
+</script>`;
+  return appleShell("Your key — coobscripts", body, bar);
 }
 
+// v34: every message a player can land on (link not verified, too fast, …), in the key page's look
 function msg(title: string, body: string) {
-  return html(title, `<p style="max-width:460px;margin:0 auto;line-height:1.5">${body}</p>`);
+  const page = `${LOGO_SVG}<h1>${title}</h1><p class="lead">coobscripts</p>
+<div class="card msg">${body}</div>`;
+  const bar = `<div class="bar"><div class="in"><a class="go" href="/getkey">Back to the key page</a><div class="cap">Start again from there to get a fresh key</div></div></div>`;
+  return appleShell(title + " — coobscripts", page, bar);
 }
 
 function text(body: string) {
@@ -256,13 +290,13 @@ async function claim(req: Request, url: URL, ip: string) {
     if (cfgS.mode === "block") {
       await logClaim("blocked: not started on key page");
       return msg("Start from the key page",
-        `Keys only come from the coobscripts key page. Open <a style="color:${GOLD}" href="/getkey">the key page</a>, tap <b>Get key</b> and finish the steps in the same browser.<br><br><span style="color:#777;font-size:12px">If you did, you probably switched browser partway (for example from Discord to Safari). Open the key page in Safari or Chrome and do it all there.</span>`);
+        `Keys only come from the coobscripts key page. Open <a href="/getkey">the key page</a>, tap <b>Get key</b> and finish the steps in the same browser.<br><br><span class="small">If you did, you probably switched browser partway (for example from Discord to Safari). Open the key page in Safari or Chrome and do it all there.</span>`);
     }
   } else if (cfgS.min > 0 && secs < cfgS.min) {
     await secBump(cfgS.mode === "block" ? "bypassblocked" : "fast");
     if (cfgS.mode === "block") {
       await logClaim("blocked: too fast");
-      return msg("Too fast", `That link finished too quickly. Open <a style="color:${GOLD}" href="/getkey">the key page</a> and go through every step.`);
+      return msg("Too fast", `That link finished too quickly. Open <a href="/getkey">the key page</a> and go through every step.`);
     }
   }
   const isWorkInk = url.searchParams.get("src") === "wk";
@@ -271,7 +305,7 @@ async function claim(req: Request, url: URL, ip: string) {
     await secBump("notverified");
     await logClaim("not verified");
     return msg("Link not verified",
-      `Go back and finish every step of the key link.<br><br><span style="color:#777;font-size:12px">status ${v.status} · ${v.body || "empty"}</span>`);
+      `Go back and finish every step of the key link.<br><br><span class="small">status ${v.status} · ${v.body || "empty"}</span>`);
   }
   await kv.set(["hash", hash], true, { expireIn: 3600 * 1000 });
   await kv.set(ipKey, used + 1, { expireIn: 2 * 3600 * 1000 });
@@ -1033,6 +1067,12 @@ h1{font-size:34px;line-height:1.12;font-weight:700;letter-spacing:-.022em;margin
 .go:active{opacity:.75}
 .cap{text-align:center;color:var(--sub);font-size:12px;margin-top:7px}
 .empty{background:var(--card);border-radius:14px;padding:18px 16px;color:var(--sub);margin-top:24px}
+.msg{padding:18px 16px;font-size:16px;line-height:1.5;margin-top:24px}
+a{color:var(--blue)}
+.small{color:var(--sub);font-size:13px}
+.keybox{font:600 22px/1.3 ui-monospace,"SF Mono",Menlo,monospace;letter-spacing:.04em;text-align:center;padding:22px 16px;word-break:break-all;-webkit-user-select:all;user-select:all}
+button.go{width:100%;border:0;font-family:inherit;cursor:pointer}
+.go.ok{background:#34c759}
 </style></head><body><div class="wrap">${body}</div>${bar}</body></html>`,
     { headers: { "content-type": "text/html; charset=utf-8" } });
 }
@@ -1047,7 +1087,7 @@ async function getKeyPage(url: URL) {
   if (hub && wk && Math.random() < 0.5) { link = wk; prov = "wk"; }
   if (link) { try { await bump(["kpv", dayStamp(), prov]); } catch { /* counting is best-effort */ } }
   const titleName = g ? gameName(game) : "coobscripts";
-  const head = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="136 118 684 786" class="logo" aria-label="coobscripts"><g stroke="#0b0814" stroke-width="4" stroke-linejoin="round"><polygon points="320,178 578,132 548,301" fill="#7a45ec"/><polygon points="578,132 548,301 674,373" fill="#9b6bff"/><polygon points="578,132 806,264 674,373" fill="#c7a8ff"/><polygon points="320,178 548,301 405,327" fill="#5a2bc4"/><polygon points="320,178 405,327 150,380" fill="#432098"/><polygon points="150,380 405,327 310,438" fill="#6a38d8"/><polygon points="150,380 310,438 150,643" fill="#8d5cf5"/><polygon points="310,438 310,585 150,643" fill="#b58cff"/><polygon points="150,643 310,585 318,845" fill="#9166f2"/><polygon points="310,585 405,697 318,845" fill="#6c3bd6"/><polygon points="318,845 405,697 578,890" fill="#4d27ac"/><polygon points="405,697 548,722 578,890" fill="#37197f"/><polygon points="548,722 806,760 578,890" fill="#5b2fc5"/><polygon points="548,722 674,650 806,760" fill="#7e4cee"/></g></svg><h1>Get your key</h1><p class="lead">${esc(titleName)}${g ? " · coobscripts" : ""}</p>`;
+  const head = `${LOGO_SVG}<h1>Get your key</h1><p class="lead">${esc(titleName)}${g ? " · coobscripts" : ""}</p>`;
   if (link === "") return appleShell("Get your key — " + esc(titleName), head + `<div class="empty">The key link for this game is coming very soon. Check the Discord.</div>`);
   if (!link) return appleShell("Get your key", head + `<div class="empty">Unknown game.</div>`);
   // little copies of the buttons people will see on Linkvertise, so they know exactly what to tap
@@ -1744,4 +1784,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v33
+// @coob-end v34
