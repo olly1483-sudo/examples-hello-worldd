@@ -1,4 +1,7 @@
-// coobscripts key server v36 — "the base" (Deno Deploy + Deno KV)
+// coobscripts key server v37 — "the base" (Deno Deploy + Deno KV)
+// v37: error reports and key timer. Loader v19 sends script errors to /report; they're grouped on the new Errors
+//      page (same error = one card, with how many times, how many people, versions and executors). /keyinfo tells
+//      the shared menu (v8) how long the player's key has left, for the timer under the script's title.
 // v36: private pages load much faster. The usage page reads everything at the same time instead of one thing after
 //      another, reads counters in batches, and keeps its big lists (who played, returning players) for a minute.
 //      The finished usage page is kept for 15 seconds, so going back to it is instant. Versions and Games read
@@ -45,7 +48,7 @@ const kv = await Deno.openKv();
 const BG = "#10101a", GOLD = "#d4af37";
 const CHUNK_SIZE = 30000;
 const SLOT_RE = /^(loader|script(_[a-z0-9]+)?)$/;
-const VERSION = "v36";
+const VERSION = "v37";
 const HISTORY_KEEP = 5;        // older versions kept for every slot, so one tap puts one back
 const MAX_CHARS = 400000;      // the biggest script the upload page accepts
 
@@ -1408,7 +1411,7 @@ function postBtn(action: string, pass: string, label: string, fields: Record<str
   return `<form class="inline" method="POST" action="${action}"${confirmText ? ` onsubmit="return confirm(${esc(JSON.stringify(confirmText))})"` : ""}>${inner}<button class="${cls}">${esc(label)}</button></form>`;
 }
 function navBar(pass: string) {
-  return `<div class="row" style="margin-bottom:14px">${postBtn("/admin", pass, "Upload", { act: "page" }, "btn2 sm")}${postBtn("/versions", pass, "Versions", {}, "btn2 sm")}${postBtn("/games", pass, "Games", {}, "btn2 sm")}${postBtn("/feedback", pass, "Feedback", {}, "btn2 sm")}<a class="btn btn2 sm" href="/stats?pass=${encodeURIComponent(pass)}">Usage</a></div>`;
+  return `<div class="row" style="margin-bottom:14px">${postBtn("/admin", pass, "Upload", { act: "page" }, "btn2 sm")}${postBtn("/versions", pass, "Versions", {}, "btn2 sm")}${postBtn("/games", pass, "Games", {}, "btn2 sm")}${postBtn("/feedback", pass, "Feedback", {}, "btn2 sm")}${postBtn("/errors", pass, "Errors", {}, "btn2 sm")}<a class="btn btn2 sm" href="/stats?pass=${encodeURIComponent(pass)}">Usage</a></div>`;
 }
 
 function loginPage(title: string, action: string, flash = "") {
@@ -1808,6 +1811,87 @@ async function feedbackPost(req: Request) {
   return feedbackPage(pass, filter);
 }
 
+// ── v37: error reports from the loader ──
+type ErrSig = { g: string; v: string; m: string; n: number; first: number; last: number; ex: Record<string, number>; ids: string[]; seen?: boolean };
+const ERR_PER_HOUR = 60;   // per connection, so one broken loop can't flood the page
+async function reportIn(url: URL, ip: string) {
+  const g = clip(url.searchParams.get("g"), 30).toLowerCase().replace(/[^a-z0-9_]/g, "") || "?";
+  const v = clip(url.searchParams.get("v"), 12).replace(/[^0-9a-z.]/gi, "");
+  const m = clip(url.searchParams.get("m"), 400);
+  const x = clip(url.searchParams.get("x"), 40) || "unknown";
+  const id = clip(url.searchParams.get("id"), 20).replace(/[^0-9]/g, "");
+  if (m.length < 3) return text("ok");
+  const hour = new Date().toISOString().slice(0, 13);
+  const who = await sha8(ip + "|" + hour);
+  const rk = ["errrate", hour, who];
+  const used = (await kv.get<number>(rk)).value || 0;
+  if (used >= ERR_PER_HOUR) return text("ok");
+  await kv.set(rk, used + 1, { expireIn: 2 * 3600 * 1000 });
+  const sig = await sha8(g + "|" + v + "|" + m);
+  const key = ["errsig", sig];
+  const cur = (await kv.get<ErrSig>(key)).value;
+  const now = Date.now();
+  const e: ErrSig = cur || { g, v, m, n: 0, first: now, last: now, ex: {}, ids: [] };
+  e.n++; e.last = now; e.seen = false;
+  e.ex[x] = (e.ex[x] || 0) + 1;
+  if (id && !e.ids.includes(id) && e.ids.length < 200) e.ids.push(id);
+  await kv.set(key, e, { expireIn: 30 * 86400 * 1000 });
+  try { await bump(["errday", dayStamp(), g]); } catch { /* best-effort */ }
+  return text("ok");
+}
+async function errorsPage(pass: string, flash = "") {
+  const list: { sig: string; e: ErrSig }[] = [];
+  for await (const it of kv.list<ErrSig>({ prefix: ["errsig"] })) if (it.value) list.push({ sig: String(it.key[1]), e: it.value });
+  list.sort((a, b) => (a.e.seen === b.e.seen ? 0 : a.e.seen ? 1 : -1) || b.e.last - a.e.last);
+  await allGames();
+  const fresh = list.filter((x) => !x.e.seen).length;
+  const cards = list.slice(0, 150).map(({ sig, e }) => {
+    const ex = Object.entries(e.ex).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${esc(k)} ${n}`).join(" · ");
+    return `<div class="card" style="${e.seen ? "opacity:.6" : ""}">${e.seen ? "" : `<b class="bad">NEW</b> `}<b>${esc(gameName(e.g))}</b> ${e.v ? "v" + esc(e.v) : ""} <span class="muted">· ${e.n} time${e.n === 1 ? "" : "s"} · ${e.ids.length} ${e.ids.length === 1 ? "person" : "people"} · last ${rel(e.last)} · first ${rel(e.first)}</span>
+<pre>${esc(e.m)}</pre>
+<div class="muted">Executors: ${ex || "unknown"}</div>
+<div class="row" style="margin-top:8px">${e.seen ? "" : postBtn("/errors", pass, "Mark seen", { act: "seen", sig }, "btn2 sm")}${postBtn("/errors", pass, "Delete", { act: "del", sig }, "danger sm", "Delete this error?")}</div></div>`;
+  }).join("");
+  return shell("Errors", `<h2>Errors</h2>${navBar(pass)}${flash ? `<p class="ok">${esc(flash)}</p>` : ""}
+<p class="muted">Errors from your scripts, sent automatically by the loader (v19+). The same error in the same game and version is one card. ${list.length} kinds of error, ${fresh} new. Kept for 30 days after the last time it happened.</p>
+${cards || `<p class="muted">No errors reported. 🎉</p>`}
+${list.length ? `<div class="row" style="margin-top:12px">${fresh ? postBtn("/errors", pass, "Mark all seen", { act: "seenall" }, "btn2 sm") : ""}${postBtn("/errors", pass, "Delete all", { act: "delall" }, "danger sm", "Delete every error report?")}</div>` : ""}`);
+}
+async function errorsPost(req: Request) {
+  const form = await req.formData();
+  const pass = String(form.get("pass") || "");
+  if (!(await adminOk(pass))) return loginPage("Errors", "/errors", "Wrong password.");
+  const act = String(form.get("act") || "");
+  const sig = String(form.get("sig") || "").replace(/[^a-z0-9]/gi, "");
+  if (act === "seen" || act === "del") {
+    const key = ["errsig", sig];
+    const cur = (await kv.get<ErrSig>(key)).value;
+    if (cur) {
+      if (act === "del") await kv.delete(key);
+      else await kv.set(key, { ...cur, seen: true }, { expireIn: 30 * 86400 * 1000 });
+    }
+  } else if (act === "seenall" || act === "delall") {
+    for await (const it of kv.list<ErrSig>({ prefix: ["errsig"] })) {
+      if (act === "delall") await kv.delete(it.key);
+      else if (!it.value.seen) await kv.set(it.key, { ...it.value, seen: true }, { expireIn: 30 * 86400 * 1000 });
+    }
+  }
+  return errorsPage(pass);
+}
+
+// ── v37: how long a key has left, for the timer in the shared menu ──
+async function keyInfo(url: URL) {
+  const key = (url.searchParams.get("key") || "").trim().toUpperCase();
+  const id = (url.searchParams.get("id") || "").trim();
+  if (!key) return json({ ok: false });
+  if (OWNER_KEYS.includes(key)) return json({ ok: true, owner: true });
+  const data = (await kv.get<{ made: number; id: string | null; hours?: number; lifetime?: boolean }>(["key", key])).value;
+  if (!data || (data.id && id && data.id !== id)) return json({ ok: false });
+  if (data.lifetime) return json({ ok: true, lifetime: true });
+  const left = Math.max(0, Math.round((data.made + (data.hours || KEY_HOURS) * 3600 * 1000 - Date.now()) / 1000));
+  return json({ ok: true, left });
+}
+
 async function route(req: Request, ip = ""): Promise<Response> {
   const url = new URL(req.url);
   switch (url.pathname) {
@@ -1847,6 +1931,15 @@ async function route(req: Request, ip = ""): Promise<Response> {
       if (!(await adminOk(pass))) return loginPage("Games", "/games", "Wrong password.");
       return gamesPage(url, pass);
     }
+    case "/report": return reportIn(url, ip || (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "?");
+    case "/keyinfo": return keyInfo(url);
+    case "/errors": {
+      if (req.method === "POST") return errorsPost(req);
+      const pass = url.searchParams.get("pass") || "";
+      if (!pass) return loginPage("Errors", "/errors");
+      if (!(await adminOk(pass))) return loginPage("Errors", "/errors", "Wrong password.");
+      return errorsPage(pass);
+    }
     case "/feedback/send": return feedbackIn(req, url, ip || req.headers.get("x-forwarded-for") || "?");
     case "/feedback": {
       if (req.method === "POST") return feedbackPost(req);
@@ -1873,4 +1966,4 @@ Deno.serve(async (req, info) => {
   }
 });
 
-// @coob-end v36
+// @coob-end v37
